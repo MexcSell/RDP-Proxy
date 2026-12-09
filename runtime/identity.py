@@ -120,4 +120,4 @@ def parse_code(code):
             raise ValueError
         return raw[:32], raw[32:]
     except (ValueError, TypeError) as exc:
-        raise ValueError("Paste the complete pairing code from the main computer.") from exc
+        raise ValueError("Paste the complete pairing code from the Host.") from exc

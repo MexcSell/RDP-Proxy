@@ -1,4 +1,4 @@
-"""Application-layer routing on the end PC. Both listeners stay on loopback."""
+"""Application-layer routing on Local. Both listeners stay on loopback."""
 import asyncio
 import contextlib
 import ipaddress
@@ -86,7 +86,7 @@ async def socks_stream(host, port, socks_port, auth):
             addr = b"\x03" + bytes([len(name)]) + name
         await write(w, b"\x05\x01\x00" + addr + struct.pack("!H", port))
         if await r.readexactly(10) != b"\x05\x00\x00\x01" + bytes(6):
-            raise OSError("Main could not open the destination")
+            raise OSError("The Host could not open the destination")
         return r, w
     except BaseException:
         w.close()
@@ -161,7 +161,7 @@ class WebRoutes:
             try:
                 self.server = await asyncio.start_server(self.accept, HOST, self.port, family=socket.AF_INET)
             except OSError as e:
-                raise ValueError(f"End PC port {self.port} is busy. Close the other proxy and try Start again.") from e
+                raise ValueError(f"Local port {self.port} is busy. Close the other proxy and try Start again.") from e
             self.port = self.server.sockets[0].getsockname()[1]
 
     def accept(self, reader, writer):

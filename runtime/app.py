@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def detect_role(main_ip):
-    """This PC is Main when it owns the configured main address."""
+    """This PC is the Host when it owns the configured Host IP."""
     if not main_ip:
         return "end"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as test:
@@ -44,16 +44,17 @@ def detect_role(main_ip):
 
 async def check_ip(proxy):
     if not proxy.listener or proxy.role != "end":
-        raise ValueError("Start End computer first.")
+        raise ValueError("Start Local first.")
     host = "api.ipify.org"
     w = None
     try:
         async with asyncio.timeout(20):
             try:
                 r, w = await socks_stream(host, 443, proxy.local_port, proxy.socks_auth)
-            except OSError as exc:
-                raise ValueError("The main computer could not connect to the IP-check service.") from exc
-            await w.start_tls(ssl.create_default_context(), server_hostname=host)
+                # Local connects optimistically, so a Host-side failure shows up here.
+                await w.start_tls(ssl.create_default_context(), server_hostname=host)
+            except (OSError, EOFError) as exc:
+                raise ValueError(proxy.last or "The Host could not connect to the IP-check service.") from exc
             await send(w, b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\nAccept: text/plain\r\n\r\n")
             head = (await r.readuntil(b"\r\n\r\n")).decode("ascii", "replace")
             if head.split(" ", 2)[1] != "200":
@@ -113,7 +114,8 @@ class Panel(http.server.ThreadingHTTPServer):
         if path == "/api/start":
             if self.start_task is not None:
                 raise ValueError("A start operation is already in progress.")
-            task = asyncio.create_task(p.start(data.get("role", ""), data.get("code", "").strip()))
+            task = asyncio.create_task(p.start(data.get("role", ""), data.get("code", "").strip(),
+                                               data.get("mode", "")))
             self.start_task = task
             try:
                 return await task
@@ -123,7 +125,6 @@ class Panel(http.server.ThreadingHTTPServer):
                 self.start_task = None
         if path == "/api/addresses":
             result = await p.configure(data.get("main_ip", ""), data.get("direct_ips", ""))
-            self.preferred = detect_role(p.main_ip)
             return {**result, "preferred": self.preferred}
         if path == "/api/stop":
             await self.cancel_start()
@@ -134,7 +135,7 @@ class Panel(http.server.ThreadingHTTPServer):
             return await check_ip(p)
         if path == "/api/pair":
             if not p.listener or p.role != "main":
-                raise ValueError("Start Main computer first.")
+                raise ValueError("Start Host first.")
             return {"code": p.code}
         if path == "/api/status":
             return {**p.status(), "preferred": self.preferred, "starting": self.start_task is not None}
@@ -184,10 +185,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("Invalid request.")
             future = asyncio.run_coroutine_threadsafe(s.action(self.path, data), s.loop)
             try:
-                result = future.result(timeout=35)
+                # Start may wait for the administrator prompt of All programs mode.
+                result = future.result(timeout=150 if self.path == "/api/start" else 35)
             except concurrent.futures.TimeoutError:
                 future.cancel()
-                raise ValueError("The operation timed out. Check the connection to the main computer.")
+                raise ValueError("The operation timed out. Check the connection to the Host.")
             self.reply(200, result)
         except (OSError, ValueError, EOFError) as exc:
             self.reply(400, {"error": str(exc) or "The network connection ended."})
@@ -240,7 +242,8 @@ def run():
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     proxy = SplitProxy(folder)
-    role = detect_role(proxy.main_ip)
+    # Preselect the role used last time; otherwise guess from the saved Host IP.
+    role = proxy.preferences["role"] or detect_role(proxy.main_ip)
     panel = Panel(proxy, loop, role)
     original = panel.action
 

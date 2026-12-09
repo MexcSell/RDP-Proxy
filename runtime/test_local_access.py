@@ -26,7 +26,7 @@ class SocksPasswordTest(unittest.IsolatedAsyncioTestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.proxy = Proxy(Path(self.folder.name), main_ip="192.0.2.10")
 
-        async def no_main(op):
+        async def no_main(op, request=b"", wait=True):
             raise ValueError("no main computer in this test")
         self.proxy.remote = no_main
         self.server = await asyncio.start_server(
@@ -65,7 +65,7 @@ class SocksPasswordTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_program_client_authenticates(self):
         # Authentication succeeds; the request then fails only because no Main is running.
-        with self.assertRaisesRegex(OSError, "Main could not open"):
+        with self.assertRaisesRegex(OSError, "Host could not open"):
             await socks_stream("example.com", 443, self.port, self.proxy.socks_auth)
 
 
@@ -138,6 +138,126 @@ class EncryptedAddressesTest(unittest.TestCase):
         self.assertEqual(env["no_proxy"], "127.0.0.1,localhost,::1")
         self.assertNotIn("198.51.100.5", " ".join(env.values()))
         self.assertNotIn("HTTPS_PROXY", env)
+
+
+class TunnelSpeedPathTest(unittest.IsolatedAsyncioTestCase):
+    """Pipelined, optimistic tunnels between a real Host and Local on loopback."""
+    async def asyncSetUp(self):
+        self.folders = [tempfile.TemporaryDirectory() for _ in range(2)]
+        self.host = Proxy(Path(self.folders[0].name), main_port=0)
+        await self.host.start("main")
+        port = self.host.listener.sockets[0].getsockname()[1]
+        self.local = Proxy(Path(self.folders[1].name), main_ip="127.0.0.1", main_port=port, local_port=0)
+        await self.local.start("end", self.host.code)
+        self.socks_port = self.local.listener.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        await self.local.stop()
+        await self.host.stop()
+        for folder in self.folders:
+            folder.cleanup()
+
+    async def open(self, host, port):
+        return await socks_stream(host, port, self.socks_port, self.local.socks_auth)
+
+    async def test_refused_destination_closes_the_connection(self):
+        r, w = await self.open("10.0.0.1", 443)   # private: the Host refuses it
+        self.assertEqual(await asyncio.wait_for(r.read(), 5), b"")
+        w.close()
+
+    async def test_relay_and_warm_pool(self):
+        import proxy
+        async def echo(r, w):
+            w.write(await r.readexactly(5)); await w.drain(); w.close()
+        server = await asyncio.start_server(echo, "127.0.0.1", 0)
+        dport = server.sockets[0].getsockname()[1]
+        with unittest.mock.patch.object(proxy, "public_target", lambda ip, source: True):
+            for _ in range(3):
+                r, w = await self.open("127.0.0.1", dport)
+                w.write(b"hello"); await w.drain()
+                self.assertEqual(await asyncio.wait_for(r.readexactly(5), 5), b"hello")
+                w.close()
+            await asyncio.sleep(0.3)
+            self.assertGreaterEqual(len(self.local.pool), proxy.POOL_MIN)  # warm connections ready
+        server.close()
+
+    async def test_rejected_token_is_reported(self):
+        self.local.token = bytes(32)               # right certificate, wrong access token
+        r, w = await self.open("192.0.2.1", 443)
+        self.assertEqual(await asyncio.wait_for(r.read(), 5), b"")
+        w.close()
+        self.assertIn("rejected this pairing code", self.local.status()["last"])
+
+    async def associate(self):
+        """SOCKS5 UDP ASSOCIATE with the program's password; returns (control, relay port)."""
+        r, w = await asyncio.open_connection("127.0.0.1", self.socks_port)
+        user, password = self.local.socks_auth
+        await send(w, b"\x05\x01\x02")
+        self.assertEqual(await r.readexactly(2), b"\x05\x02")
+        await send(w, b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password)
+        self.assertEqual(await r.readexactly(2), b"\x01\x00")
+        await send(w, b"\x05\x03\x00\x01" + bytes(6))
+        reply = await asyncio.wait_for(r.readexactly(10), 5)
+        return (r, w), reply
+
+    async def test_udp_round_trip_and_peer_filter(self):
+        import proxy, socket as s
+        loop = asyncio.get_running_loop()
+        echo = s.socket(s.AF_INET, s.SOCK_DGRAM); echo.bind(("127.0.0.1", 0)); echo.setblocking(False)
+        stranger = s.socket(s.AF_INET, s.SOCK_DGRAM); stranger.bind(("127.0.0.1", 0))
+        client = s.socket(s.AF_INET, s.SOCK_DGRAM); client.bind(("127.0.0.1", 0)); client.setblocking(False)
+        eport = echo.getsockname()[1]
+        with unittest.mock.patch.object(proxy, "public_target", lambda ip, source: True):
+            (cr, cw), reply = await self.associate()
+            self.assertEqual(reply[1], 0)
+            relay = ("127.0.0.1", int.from_bytes(reply[8:10], "big"))
+            header = b"\0\0\0\x01" + bytes([127, 0, 0, 1]) + eport.to_bytes(2, "big")
+            client.sendto(header + b"ping", relay)
+            data, host_side = await asyncio.wait_for(loop.sock_recvfrom(echo, 2048), 5)
+            self.assertEqual(data, b"ping")
+            # An endpoint the association never sent to can't reach the client...
+            stranger.sendto(b"spoof", host_side)
+            # ...but the endpoint it did send to can.
+            echo.sendto(b"pong", host_side)
+            got, _ = await asyncio.wait_for(loop.sock_recvfrom(client, 2048), 5)
+            self.assertEqual(got, header + b"pong")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(loop.sock_recvfrom(client, 2048), 0.5)
+            cw.close()
+        for sock in (echo, stranger, client):
+            sock.close()
+
+    async def test_udp_to_private_address_is_dropped(self):
+        import socket as s
+        loop = asyncio.get_running_loop()
+        target = s.socket(s.AF_INET, s.SOCK_DGRAM); target.bind(("127.0.0.1", 0)); target.setblocking(False)
+        client = s.socket(s.AF_INET, s.SOCK_DGRAM); client.bind(("127.0.0.1", 0))
+        (cr, cw), reply = await self.associate()   # real public_target: loopback is not public
+        relay = ("127.0.0.1", int.from_bytes(reply[8:10], "big"))
+        client.sendto(b"\0\0\0\x01" + bytes([127, 0, 0, 1]) + target.getsockname()[1].to_bytes(2, "big") + b"x", relay)
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(loop.sock_recvfrom(target, 2048), 0.5)
+        cw.close(); target.close(); client.close()
+
+    async def test_old_host_without_udp_is_reported(self):
+        async def old_serve_main(reader, writer):   # a Host from before UDP support
+            await reader.readexactly(37)
+        await self.local.stop(); await self.host.stop()
+        self.host.serve_main = old_serve_main
+        await self.host.start("main")
+        port = self.host.listener.sockets[0].getsockname()[1]
+        self.local.main_port = port
+        old_remote = self.local.remote
+        self.local.remote = lambda op, request=b"", wait=True: old_remote(op, request, wait) if op != b"P" else self.fake_probe()
+        await self.local.start("end", self.host.code)
+        self.socks_port = self.local.listener.sockets[0].getsockname()[1]
+        _, reply = await self.associate()
+        self.assertEqual(reply[1], 1)
+        self.assertIn("Update the Host", self.local.status()["last"])
+
+    async def fake_probe(self):
+        r, w = await self.local.dial_host()
+        return r, w
 
 
 if __name__ == "__main__":

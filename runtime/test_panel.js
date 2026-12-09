@@ -4,16 +4,17 @@ const assert = require('node:assert/strict');
 const source = fs.readFileSync(__dirname + '/panel.js', 'utf8');
 const html = fs.readFileSync(__dirname + '/panel.html', 'utf8');
 const nodes = Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(m => [m[1], {disabled:true, value:'', focus(){}, classList:{toggle(){},remove(){}}}]));
-const selected = {value:'end'};
+// One checked radio per group: role (main/end) and mode (browser/all).
+const radios = {role:{value:'end'}, mode:{value:'browser'}};
 const state = {running:true, role:'end', preferred:'end', paired:true, completed:4, main:'198.51.100.7:8443', last:''};
-const context = vm.createContext({document:{getElementById:id=>nodes[id],querySelector:()=>selected,querySelectorAll:()=>[]},location:{hash:'#key',pathname:'/'},sessionStorage:{setItem(){},getItem(){}},history:{replaceState(){}},fetch:async()=>({ok:true,json:async()=>state}),setInterval(){}});
+const context = vm.createContext({document:{getElementById:id=>nodes[id],querySelector:q=>{const m=/name=(\w+)\](?:\[value="(\w+)"\])?/.exec(q); if(!m) return null; if(m[2]) return {set checked(v){if(v) radios[m[1]].value=m[2];}}; return radios[m[1]];},querySelectorAll:()=>[]},location:{hash:'#key',pathname:'/'},sessionStorage:{setItem(){},getItem(){}},history:{replaceState(){}},fetch:async()=>({ok:true,json:async()=>state}),setInterval(){}});
 (async()=>{
   vm.runInContext(source,context);
   await vm.runInContext('refresh(true)',context);
   assert.equal(nodes.stop.disabled,false);
   assert.equal(nodes.start.disabled,true);
   assert.equal(nodes.editAddresses.disabled,true);
-  assert.equal(nodes.viaAddr.textContent,'via 198.51.100.7');
+  assert.equal(nodes.viaAddr.textContent,'198.51.100.7');
   state.running=false;
   await vm.runInContext('refresh()',context);
   assert.equal(nodes.start.disabled,false);
@@ -22,7 +23,7 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   state.main_ip='192.0.2.1'; state.direct_ips=['192.0.2.2'];
   await vm.runInContext('refresh()',context);
   assert.equal(nodes.editAddresses.disabled,false);
-  assert.equal(nodes.viaAddr.textContent,'via 192.0.2.1');
+  assert.equal(nodes.viaAddr.textContent,'192.0.2.1');
   state.starting=true;
   await vm.runInContext('refresh()',context);
   assert.equal(nodes.status.textContent,'Connecting...');
@@ -37,8 +38,26 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   await vm.runInContext('refresh()',context);
   assert.equal(nodes.start.disabled,true);
   assert.equal(nodes.addressEditor.hidden,false);
-  assert.match(nodes.editHint.textContent,/main computer's IPv4 address/);
-  assert.equal(nodes.mainAddr.textContent,'Not set');
-  assert.equal(nodes.viaAddr.textContent,'Main address not set');
+  assert.match(nodes.editHint.textContent,/Enter the Host IP/);
+  assert.equal(nodes.viaAddr.textContent,'Not set');
+  assert.equal(nodes.directAddr.textContent,'None');
+  // First run on the Host: the panel starts on Local, opens the address editor, and the
+  // user then switches to Host. Start must be usable without entering any address.
+  assert.equal(nodes.addressEditor.hidden,false);
+  radios.role.value='main';
+  vm.runInContext('render()',context);
+  assert.equal(nodes.start.disabled,false);
+  state.role='main'; state.preferred='main';
+  await vm.runInContext('pickRole=true; refresh()',context);
+  assert.equal(radios.role.value,'main');
+  assert.equal(nodes.endFields.hidden,true);
+  assert.equal(nodes.start.disabled,false);
+  assert.equal(nodes.mainAddr.textContent,'All network interfaces, port 8443');
+  // Local in All programs mode: the mode is restored and the routed terminal is hidden.
+  Object.assign(state,{role:'end',preferred:'end',running:true,mode:'all',main_ip:'192.0.2.1',main:'192.0.2.1:8443'});
+  await vm.runInContext('refresh(true)',context);
+  assert.equal(radios.mode.value,'all');
+  assert.equal(nodes.terminal.hidden,true);
+  assert.equal(nodes.check.hidden,false);
   console.log('Panel status compatibility and cancellation controls tests passed.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

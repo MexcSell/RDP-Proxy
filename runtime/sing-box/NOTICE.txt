@@ -1,0 +1,14 @@
+sing-box 1.14.8 (windows-amd64)
+
+This folder contains an unmodified copy of sing-box, used by Paired App Proxy for
+"All programs" mode. sing-box is free software, licensed under the GNU General
+Public License version 3 or later, with the additional term in LICENSE.
+
+  Project:      https://github.com/SagerNet/sing-box
+  Source code:  https://github.com/SagerNet/sing-box/tree/v1.14.8
+  Release:      https://github.com/SagerNet/sing-box/releases/tag/v1.14.8
+  SHA-256 of sing-box.exe:
+                3d017d140f8036abbadb1d66da82511a79db26312e46b2df03f19ec89f5cec1f
+
+The GNU GPL version 3 is available at https://www.gnu.org/licenses/gpl-3.0.txt.
+Paired App Proxy runs sing-box as a separate program and is not a derivative of it.

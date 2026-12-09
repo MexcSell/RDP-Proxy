@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import unittest
 from app import Panel
 
@@ -6,7 +6,7 @@ class FakeProxy:
     def __init__(self):
         self.entered = asyncio.Event()
         self.cleaned = False
-    async def start(self, role, code):
+    async def start(self, role, code, mode=""):
         self.entered.set()
         try:
             await asyncio.Future()

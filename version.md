@@ -5,6 +5,71 @@
 The source code contains no version string, so this file is the only record of
 the version number.
 
+## Unreleased
+
+Changes since 0.1.0, not yet given a version number. **Update both PCs**:
+All programs mode needs a Host of this version, and the roles were renamed.
+
+### Changed
+
+* Roles renamed in the control panel and messages: Main computer → **Host**,
+  End computer → **Local**. Address labels: **Host IP** and **Direct IP (It
+  does not go through the Host IP.)**. Internally the roles keep their names
+  (`main`, `end`), so saved settings still work.
+* The Host needs no address settings and no longer shows them. It listens on
+  all network interfaces, so it also works behind a router with a port
+  forward. Each connection leaves from the Host address the tunnel arrived
+  on, and the Host refuses destinations that are its own addresses.
+* The program remembers the last role and Route and preselects them.
+* The control panel is compact: every state fits in a 700 × 700 window
+  without scrolling (the optional help section, when opened, may scroll).
+
+### Added
+
+* **Route** choice on Local: **Edge & Chrome** (the Windows proxy setting, as
+  before) or **All programs**: a virtual network adapter (sing-box 1.14.8 with
+  Wintun) sends every program's TCP and UDP traffic through the Host. It asks
+  for administrator approval at every Start, sends DNS through the Host,
+  refuses HTTP/3 so browsers use TCP, and keeps LAN addresses, Direct IPs and
+  ping on Local's own connection.
+* UDP through the tunnel: SOCKS5 UDP ASSOCIATE on Local and a new `U` tunnel
+  operation on the Host, with the same public-address check per datagram.
+* Bundled `runtime\sing-box\` (sing-box.exe, 82 MB, GPL-3.0-or-later, with
+  LICENSE and NOTICE.txt). The elevated helper only runs the file with the
+  pinned SHA-256.
+
+### Faster
+
+* New connections start in about 1 round trip instead of about 5: a warm
+  pool of verified connections to the Host, the token and request sent in one
+  write, and optimistic connect. Measured on loopback with a 60 ms relay:
+  308 ms → 63 ms to the first reply byte, also after a 10-second pause. See
+  *Speed* in [readme.md](readme.md).
+* The tunnel listeners accept 1024 connections each instead of 128, for All
+  programs mode.
+* Download speed is still capped by the Host's upload speed and the distance
+  between the PCs, which code can't change.
+
+### Verification
+
+Tested on Linux with Python 3.12, not with the bundled Windows runtime:
+
+* 28 Python tests and the control panel test pass. They include a real Host
+  and Local on loopback (TCP, UDP, warm pool, optimistic connect, an older
+  Host without UDP), and All programs mode with a fake elevated helper
+  (including stopping when sing-box exits on its own).
+* The control panel was rendered with Chromium at 700 × 700 in six states
+  (Local first use, Local editing addresses, Local running in each Route,
+  Local stopped with a 700-character start error, Host running with the
+  pairing code shown). None needs scrolling.
+* The sing-box configuration was written against the 1.14.8 documentation and
+  compared with v2rayN's Windows TUN template. It has **not** been run: this
+  environment can't run sing-box or Windows.
+
+Not run: anything on Windows, in particular the UAC prompt, `tun_helper.py`,
+sing-box with the generated configuration, the virtual adapter's routes and
+DNS, and whether IPv6 and DNS really stay off Local's own connection.
+
 ## 0.1.0 (2026-12-09)
 
 This is the first versioned snapshot of Paired App Proxy. README.txt mentions

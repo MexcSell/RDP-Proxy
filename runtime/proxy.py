@@ -1,4 +1,6 @@
 import asyncio
+import collections
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -6,16 +8,26 @@ import secrets
 import socket
 import ssl
 import struct
+import time
 
 from identity import TLS_NAME, load, make_code, parse_code, save, server_context, server_identity
 
 MAIN_PORT = 8443
+LISTEN_ALL = "0.0.0.0"  # Host accepts the tunnel on every network interface.
 LOCAL_PORT = 1080
 LOCAL_IP = "127.0.0.1"
 TIMEOUT = 12
 CHUNK = 32768
-CAPACITY = 128
+# Concurrent connections per tunnel listener. In All programs mode every TCP flow, UDP
+# association (up to UDP_IDLE) and warm connection counts, for a whole desktop.
+CAPACITY = 1024
 MAGIC = b"PAP1"
+# Warm connections: Local keeps a few TLS connections to the Host open and verified, so a
+# new application connection skips the TCP and TLS handshakes. The Host drops a connection
+# that sends nothing for TIMEOUT seconds, so each warm one is used or replaced well before.
+POOL_MIN, POOL_MAX = 2, 16
+POOL_AGE = 8.0
+POOL_IDLE = 60.0  # Stop keeping warm connections after this long without traffic.
 EMPTY_BIND = b"\x00" * 6
 
 
@@ -35,12 +47,25 @@ def abort(writer):
         writer.transport.abort()
 
 
-async def read_target(reader):
+def full_hostname(host):
+    """host as an absolute DNS name, or None unless it is a full Internet hostname."""
+    labels = host.rstrip(".").split(".")
+    if (len(labels) < 2 or len(host.rstrip(".")) > 253 or
+        any(not 1 <= len(label) <= 63 or label[0] == "-" or label[-1] == "-"
+            or any(not (c.isascii() and (c.isalnum() or c == "-")) for c in label) for label in labels)):
+        return None
+    # An absolute DNS query also avoids the Host's local search suffixes.
+    return host.rstrip(".") + "."
+
+
+async def read_target(reader, udp=False):
+    """Read a SOCKS5 request. Returns (request bytes, host, port); request[1] is the command:
+    1 CONNECT, or 3 UDP ASSOCIATE when udp=True (then host and port may be zero)."""
     ver, cmd, reserved, kind = await reader.readexactly(4)
     if ver != 5 or reserved != 0:
         raise Refused(1, "Invalid SOCKS5 request.")
-    if cmd != 1:
-        raise Refused(7, "Only TCP CONNECT is supported.")
+    if cmd != 1 and not (udp and cmd == 3):
+        raise Refused(7, "Only TCP CONNECT and UDP ASSOCIATE are supported.")
     if kind == 1:
         raw = await reader.readexactly(4)
         host = socket.inet_ntop(socket.AF_INET, raw)
@@ -48,30 +73,36 @@ async def read_target(reader):
         n = (await reader.readexactly(1))[0]
         name = await reader.readexactly(n)
         try:
-            host = name.decode("ascii")
+            host = full_hostname(name.decode("ascii"))
         except UnicodeError as exc:
             raise Refused(8, "Invalid target hostname.") from exc
-        # An absolute DNS query also avoids the main computer's local search suffixes.
-        labels = host.rstrip(".").split(".")
-        if (len(labels) < 2 or len(host.rstrip(".")) > 253 or
-            any(not 1 <= len(label) <= 63 or label[0] == "-" or label[-1] == "-"
-                or any(not (c.isalnum() or c == "-") for c in label) for label in labels)):
+        if host is None:
             raise Refused(8, "A full Internet hostname is required.")
-        host = host.rstrip(".") + "."
         raw = bytes([n]) + name
     else:
         raise Refused(8, "This proxy uses IPv4 Internet destinations.")
     port_bytes = await reader.readexactly(2)
     port = int.from_bytes(port_bytes, "big")
-    if not port:
+    if not port and cmd == 1:
         raise Refused(1, "Invalid port.")
-    return bytes((5, 1, 0, kind)) + raw + port_bytes, host, port
+    return bytes((5, cmd, 0, kind)) + raw + port_bytes, host, port
+
+
+def is_local_address(ip):
+    """True when ip belongs to one of this computer's own network interfaces."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind((ip, 0))
+            return True
+        except OSError:
+            return False
 
 
 def public_target(ip, source):
     addr = ipaddress.IPv4Address(ip)
+    # Never let a Local reach services on the Host itself through its own addresses.
     return (addr.is_global and not addr.is_multicast and not addr.is_reserved
-            and not addr.is_loopback and str(addr) != source)
+            and not addr.is_loopback and str(addr) != source and not is_local_address(str(addr)))
 
 
 async def dial_destination(host, port, source):
@@ -79,7 +110,7 @@ async def dial_destination(host, port, source):
         infos = await asyncio.get_running_loop().getaddrinfo(host, port, family=socket.AF_INET,
                                                             type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        raise Refused(4, "DNS lookup failed on the main computer.") from exc
+        raise Refused(4, "DNS lookup failed on the Host.") from exc
     # Connect to the exact addresses checked here. Never resolve the hostname again.
     candidates = list(dict.fromkeys(info[4][0] for info in infos if public_target(info[4][0], source)))
     if not candidates:
@@ -90,15 +121,136 @@ async def dial_destination(host, port, source):
                                          local_addr=(source, 0)), 4)
         except (OSError, TimeoutError):
             continue
-    raise Refused(5, "The destination could not be reached from the main computer.")
+    raise Refused(5, "The destination could not be reached from the Host.")
 
 
-def socks_reply(code=0):
-    return bytes((5, code, 0, 1)) + EMPTY_BIND
+def socks_reply(code=0, udp_port=0):
+    bind = socket.inet_aton(LOCAL_IP) + struct.pack("!H", udp_port) if udp_port else EMPTY_BIND
+    return bytes((5, code, 0, 1)) + bind
 
 
-async def relay(plain_r, plain_w, tls_r, tls_w):
+# UDP through the tunnel. After the "U" operation both sides exchange frames: a 2-byte
+# length, then the SOCKS5 UDP address (ATYP, address, port) and the datagram. A SOCKS5 UDP
+# datagram minus its first three bytes (RSV, FRAG) is exactly that. Length 0 ends it.
+UDP_IDLE = 300          # seconds without datagrams before an association closes
+UDP_QUEUE = 512         # datagrams waiting for the tunnel; more are dropped, as UDP allows
+UDP_BUFFER = 1 << 20    # bytes queued towards the tunnel before datagrams are dropped
+UDP_PEERS = 512         # remote endpoints a Host association accepts replies from
+
+
+class LocalUdp(asyncio.DatagramProtocol):
+    """Local's UDP relay port for one SOCKS5 UDP ASSOCIATE."""
+    def __init__(self):
+        self.transport, self.peer = None, None
+        self.queue = asyncio.Queue(UDP_QUEUE)
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        if self.peer is None:
+            self.peer = addr  # The SOCKS client's own UDP socket; ignore anyone else.
+        if addr != self.peer or len(data) < 10 or data[:3] != b"\0\0\0" or data[3] not in (1, 3):
+            return  # Fragmented, IPv6 or malformed datagrams are dropped.
+        if len(data) - 3 <= 0xFFFF:
+            with contextlib.suppress(asyncio.QueueFull):
+                self.queue.put_nowait(data[3:])
+
+
+class HostUdp(asyncio.DatagramProtocol):
+    """The Host's Internet-side UDP socket for one association."""
+    def __init__(self, writer, peers):
+        self.writer, self.peers = writer, peers
+
+    def datagram_received(self, data, addr):
+        # Like a port-restricted NAT: only endpoints this association sent to may answer.
+        if (addr[0], addr[1]) not in self.peers or len(data) > 0xFFFF - 7:
+            return
+        if self.writer.transport.get_write_buffer_size() > UDP_BUFFER:
+            return  # The tunnel is backed up: drop, as a congested network would.
+        payload = b"\x01" + socket.inet_aton(addr[0]) + struct.pack("!H", addr[1]) + data
+        self.writer.write(struct.pack("!H", len(payload)) + payload)
+
+
+async def relay_udp_local(control, udp, tls_r, tls_w):
+    """Carry one association until the SOCKS client closes its TCP connection."""
+    async def up():
+        while True:
+            payload = await udp.queue.get()
+            await send(tls_w, struct.pack("!H", len(payload)) + payload)
+
+    async def down():
+        while n := int.from_bytes(await tls_r.readexactly(2), "big"):
+            payload = await tls_r.readexactly(n)
+            if udp.peer is not None:
+                udp.transport.sendto(b"\0\0\0" + payload, udp.peer)
+
+    async def hold():
+        while await control.read(4096):
+            pass
+
+    tasks = [asyncio.create_task(f()) for f in (up, down, hold)]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        with contextlib.suppress(OSError, RuntimeError):
+            await send(tls_w, b"\0\0")  # End of association.
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def relay_udp_host(reader, writer, source):
+    loop = asyncio.get_running_loop()
+    peers = collections.OrderedDict()
+    transport, _ = await loop.create_datagram_endpoint(
+        lambda: HostUdp(writer, peers), local_addr=(source, 0), family=socket.AF_INET)
+    names = {}
+    try:
+        while True:
+            async with asyncio.timeout(UDP_IDLE):
+                n = int.from_bytes(await reader.readexactly(2), "big")
+                if not n:
+                    return
+                payload = await reader.readexactly(n)
+            try:
+                if payload[0] == 1:
+                    ip, rest = socket.inet_ntop(socket.AF_INET, payload[1:5]), payload[5:]
+                elif payload[0] == 3:
+                    size = payload[1]
+                    host = full_hostname(payload[2:2 + size].decode("ascii"))
+                    rest = payload[2 + size:]
+                    if host is None:
+                        continue
+                    if host not in names:
+                        if len(names) > 256:
+                            names.clear()
+                        infos = await loop.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_DGRAM)
+                        names[host] = infos[0][4][0]
+                    ip = names[host]
+                else:
+                    continue
+                port, data = int.from_bytes(rest[:2], "big"), rest[2:]
+            except (IndexError, UnicodeError, OSError):
+                continue
+            # The same rule as TCP: public IPv4 only, never the Host itself. Endpoints already
+            # in peers passed this check, so a stream of datagrams is checked once.
+            if len(rest) < 2 or not port:
+                continue
+            if (ip, port) not in peers and not public_target(ip, source):
+                continue
+            peers[(ip, port)] = True
+            peers.move_to_end((ip, port))
+            if len(peers) > UDP_PEERS:
+                peers.popitem(last=False)
+            transport.sendto(data, (ip, port))
+    finally:
+        transport.close()
+
+
+async def relay(plain_r, plain_w, tls_r, tls_w, confirm=None):
     # Explicit EOF records preserve TCP half-closes across TLS in each direction.
+    # confirm, if given, reads the Host's answer before any data flows back.
     async def to_tls():
         while True:
             data = await plain_r.read(CHUNK)
@@ -107,6 +259,8 @@ async def relay(plain_r, plain_w, tls_r, tls_w):
                 return
 
     async def from_tls():
+        if confirm is not None:
+            await confirm(tls_r)
         while True:
             n = int.from_bytes(await tls_r.readexactly(2), "big")
             if n == 0:
@@ -143,6 +297,11 @@ class Proxy:
         self.token = b""
         self.count = 0
         self.last = ""
+        self.pool = []                       # (expires, reader, writer), verified and unused
+        self.pool_task = None
+        self.pool_wake = asyncio.Event()     # set when a warm connection is used up
+        self.recent = collections.deque()    # times of tunnel opens in the last POOL_AGE s: pool size
+        self.last_use = 0.0                  # last tunnel open: the pool stays warm POOL_IDLE s after it
         # The local SOCKS5 port is used only by this program. A new password at each
         # launch keeps other programs and other users on this PC out of the tunnel.
         self.socks_auth = (b"pap", secrets.token_urlsafe(24).encode())
@@ -151,7 +310,7 @@ class Proxy:
         return {"role": self.role, "running": self.listener is not None,
                 "paired": (self.folder / "end.bin").exists(), "completed": self.count,
                 "active": len(self.connections), "last": self.last,
-                "main": f"{self.main_ip}:{self.main_port}" if self.main_ip else "", "local": f"{LOCAL_IP}:{self.local_port}"}
+                "main": f"{self.main_ip}:{self.main_port}" if self.main_ip else "", "port": self.main_port, "local": f"{LOCAL_IP}:{self.local_port}"}
 
     async def start(self, role, code=""):
         async with self.gate:
@@ -159,8 +318,8 @@ class Proxy:
                 if role == self.role:
                     return self.status()
                 raise ValueError("Stop the current role before starting another.")
-            if not self.main_ip:
-                raise ValueError("Enter the main computer's IPv4 address first (Edit addresses).")
+            if role == "end" and not self.main_ip:
+                raise ValueError("Enter the Host IP first (Edit addresses).")
             self.last, self.count = "", 0
             try:
                 if role == "main":
@@ -168,7 +327,7 @@ class Proxy:
                     self.context = server_context(identity, self.folder)
                     self.code = make_code(identity)
                     self.token = bytes.fromhex(identity["token"])
-                    addr, port, handler = self.main_ip, self.main_port, self.serve_main
+                    addr, port, handler = LISTEN_ALL, self.main_port, self.serve_main
                 elif role == "end":
                     path = self.folder / "end.bin"
                     if not code and path.exists():
@@ -184,7 +343,7 @@ class Proxy:
                     probe.close()
                     addr, port, handler = LOCAL_IP, self.local_port, self.serve_end
                 else:
-                    raise ValueError("Choose Main computer or End computer.")
+                    raise ValueError("Choose Host or Local.")
                 try:
                     tls_options = ({"ssl": self.context, "ssl_handshake_timeout": TIMEOUT,
                                     "ssl_shutdown_timeout": 2} if role == "main" else {})
@@ -193,7 +352,7 @@ class Proxy:
                         family=socket.AF_INET, start_serving=False, **tls_options)
                 except OSError as exc:
                     if role == "main":
-                        raise ValueError(f"Cannot listen on {addr}:{port}. Run Main on the Windows host or VM that owns {addr}, and check that the port is free.") from exc
+                        raise ValueError(f"Cannot listen on port {port}. Check that no other program uses it.") from exc
                     raise ValueError(f"Cannot listen on {addr}:{port}. Close the app already using this port.") from exc
                 if role == "end":
                     save(path, {"code": code})
@@ -222,6 +381,7 @@ class Proxy:
             await asyncio.gather(*tasks, return_exceptions=True)
         if listener:
             await listener.wait_closed()
+        await self.drain_pool()
         self.role, self.code, self.token, self.fingerprint, self.context = "", "", b"", b"", None
 
     def accept(self, handler, reader, writer):
@@ -250,9 +410,18 @@ class Proxy:
             if asyncio.current_task().cancelling():
                 abort(writer)
 
-    async def remote(self, op):
+    def host_error(self, exc, stage):
+        """A readable error for a failed connection to the Host, or None to re-raise."""
+        if isinstance(exc, TimeoutError) or getattr(exc, "winerror", None) == 121:
+            return ValueError(f"Connection timed out while {stage} at {self.main_ip}:{self.main_port}. Check network stability and whether the Host is running, then try Start again.")
+        if isinstance(exc, (OSError, EOFError)) and not isinstance(exc, asyncio.CancelledError):
+            return ValueError(f"Could not reach the paired Host at {self.main_ip}:{self.main_port}. Check Start, the inbound firewall rule, and any upstream port forward.")
+        return None
+
+    async def dial_host(self):
+        """A new TLS connection to the Host whose certificate matches the pairing code."""
         writer = None
-        stage = "connecting to the main computer"
+        stage = "connecting to the Host"
         try:
             async with asyncio.timeout(TIMEOUT):
                 reader, writer = await asyncio.open_connection(
@@ -261,21 +430,122 @@ class Proxy:
                 stage = "verifying the pairing code"
                 cert = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
                 if not hmac.compare_digest(hashlib.sha256(cert).digest(), self.fingerprint):
-                    raise ValueError("The main computer's certificate does not match the pairing code.")
-                await send(writer, MAGIC + self.token + op)
-                if await reader.readexactly(1) != b"Y":
-                    raise ValueError("Main rejected this pairing code. Copy its current code.")
+                    raise ValueError("The Host's certificate does not match the pairing code.")
                 return reader, writer
         except BaseException as exc:
             abort(writer)
-            if isinstance(exc, TimeoutError) or getattr(exc, "winerror", None) == 121:
-                raise ValueError(f"Connection timed out while {stage} at {self.main_ip}:{self.main_port}. Check network stability and whether Main is running, then try Start again.") from exc
-            if isinstance(exc, (OSError, EOFError)) and not isinstance(exc, asyncio.CancelledError):
-                raise ValueError(f"Could not reach the paired main computer at {self.main_ip}:{self.main_port}. Check Start, the inbound firewall rule, and any upstream port forward.") from exc
+            error = self.host_error(exc, stage)
+            if error:
+                raise error from exc
             raise
+
+    async def remote(self, op, request=b"", wait=True):
+        """Open a tunnel. The access token, operation and request go out in one write
+        (the Host reads them in order), so no round trip is spent waiting for "Y".
+        With wait=False the caller reads the Host's answer itself (see confirm)."""
+        if op != b"P":
+            self.note_demand()
+        warm = self.take_warm()
+        while True:
+            reader, writer = warm if warm else await self.dial_host()
+            try:
+                async with asyncio.timeout(TIMEOUT):
+                    await send(writer, MAGIC + self.token + op + request)
+                    if not wait:
+                        return reader, writer
+                    answer = await reader.readexactly(1)
+            except BaseException as exc:
+                abort(writer)
+                if warm and not isinstance(exc, asyncio.CancelledError):
+                    warm = None  # The warm connection went stale: retry once on a new one.
+                    continue
+                if isinstance(exc, asyncio.IncompleteReadError) and op not in (b"P", b"T"):
+                    raise ValueError("The Host closed the connection. Update the Host to this version.") from exc
+                error = self.host_error(exc, "waiting for the Host")
+                if error:
+                    raise error from exc
+                raise
+            if answer != b"Y":
+                abort(writer)
+                raise ValueError("The Host rejected this pairing code. Copy its current code.")
+            return reader, writer
+
+    async def confirm(self, reader):
+        """Read the Host's answer to an optimistic tunnel: "Y", then the SOCKS status."""
+        async with asyncio.timeout(TIMEOUT * 2):
+            if await reader.readexactly(1) != b"Y":
+                self.last = "The Host rejected this pairing code. Copy its current code."
+                raise ConnectionError(self.last)
+            if (await reader.readexactly(1))[0] != 0:
+                raise ConnectionError("The Host could not open the destination.")
+
+    def take_warm(self):
+        now = time.monotonic()
+        while self.pool:
+            expires, reader, writer = self.pool.pop()
+            if expires > now and not writer.is_closing() and not reader.at_eof():
+                self.pool_wake.set()  # Replace it right away.
+                return reader, writer
+            writer.close()
+        return None
+
+    def note_demand(self):
+        self.last_use = time.monotonic()
+        self.recent.append(self.last_use)
+        if self.role == "end" and self.listener and (self.pool_task is None or self.pool_task.done()):
+            self.pool_task = asyncio.create_task(self.keep_warm())
+
+    async def keep_warm(self):
+        """Keep enough verified connections ready for the recent rate of new tunnels."""
+        try:
+            while self.listener is not None and time.monotonic() - self.last_use < POOL_IDLE:
+                now = time.monotonic()
+                for entry in [e for e in self.pool if e[0] <= now]:
+                    self.pool.remove(entry)
+                    entry[2].close()
+                while self.recent and self.recent[0] < now - POOL_AGE:
+                    self.recent.popleft()
+                missing = max(POOL_MIN, min(POOL_MAX, len(self.recent))) - len(self.pool)
+                if missing > 0:
+                    results = await asyncio.gather(*(self.dial_host() for _ in range(missing)),
+                                                   return_exceptions=True)
+                    failed = False
+                    for result in results:
+                        if isinstance(result, asyncio.CancelledError):
+                            raise result
+                        if isinstance(result, BaseException):
+                            failed = True
+                        else:
+                            self.pool.append((time.monotonic() + POOL_AGE, *result))
+                    if failed:
+                        await asyncio.sleep(2)  # The Host is unreachable: don't hammer it.
+                try:
+                    await asyncio.wait_for(self.pool_wake.wait(), 0.5)
+                except TimeoutError:
+                    pass
+                self.pool_wake.clear()
+        finally:
+            if self.pool_task is asyncio.current_task():
+                self.pool_task = None
+            if self.listener is None or time.monotonic() - self.last_use >= POOL_IDLE:
+                for _, _, writer in self.pool:
+                    writer.close()
+                self.pool.clear()
+
+    async def drain_pool(self):
+        task, self.pool_task = self.pool_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        for _, _, writer in self.pool:
+            abort(writer)
+        self.pool.clear()
+        self.recent.clear()
+        self.last_use = 0.0
 
     async def serve_main(self, reader, writer):
         dest = None
+        source = writer.get_extra_info("sockname")[0]
         try:
             async with asyncio.timeout(TIMEOUT):
                 header = await reader.readexactly(37)
@@ -283,14 +553,19 @@ class Proxy:
                     await send(writer, b"N")
                     return
                 op = header[-1:]
-                if op not in (b"P", b"T"):
+                if op not in (b"P", b"T", b"U"):
                     return
                 await send(writer, b"Y")
                 if op == b"P":
                     return
+                udp = op == b"U"
+            if udp:
+                self.count += 1
+                return await relay_udp_host(reader, writer, source)
+            async with asyncio.timeout(TIMEOUT):
                 try:
                     _, host, port = await read_target(reader)
-                    dr, dest = await dial_destination(host, port, self.main_ip)
+                    dr, dest = await dial_destination(host, port, source)
                 except Refused as exc:
                     await send(writer, bytes([exc.code]))
                     return
@@ -304,7 +579,7 @@ class Proxy:
                     abort(dest)
 
     async def serve_end(self, reader, writer):
-        remote = None
+        remote = udp = None
         try:
             async with asyncio.timeout(TIMEOUT * 2):
                 ver, n = await reader.readexactly(2)
@@ -322,22 +597,36 @@ class Proxy:
                     await send(writer, b"\x01\x01")
                     return
                 await send(writer, b"\x01\x00")
+                # Optimistic connect: tell the application it is connected as soon as the
+                # request is on its way, so its first data (a TLS ClientHello, say) travels
+                # with it. If the Host then refuses, the application sees the connection close.
                 try:
-                    req, _, _ = await read_target(reader)
-                    rr, remote = await self.remote(b"T")
-                    await send(remote, req)
-                    result = (await rr.readexactly(1))[0]
+                    req, _, _ = await read_target(reader, udp=True)
+                    if req[1] == 3:
+                        # UDP waits for the Host's "Y": a Host without UDP support says nothing.
+                        rr, remote = await self.remote(b"U")
+                        _, udp = await asyncio.get_running_loop().create_datagram_endpoint(
+                            LocalUdp, local_addr=(LOCAL_IP, 0), family=socket.AF_INET)
+                    else:
+                        rr, remote = await self.remote(b"T", req, wait=False)
+                    result = 0
                 except Refused as exc:
                     result = exc.code
                 except (ValueError, OSError, EOFError) as exc:
                     self.last = str(exc)[:240]
                     result = 1
-                await send(writer, socks_reply(result))
+                port = udp.transport.get_extra_info("sockname")[1] if udp else 0
+                await send(writer, socks_reply(result, port))
                 if result != 0:
                     return
             self.count += 1
-            await relay(reader, writer, rr, remote)
+            if udp:
+                await relay_udp_local(reader, udp, rr, remote)
+            else:
+                await relay(reader, writer, rr, remote, confirm=self.confirm)
         finally:
+            if udp:
+                udp.transport.close()
             if remote:
                 remote.close()
                 if asyncio.current_task().cancelling():

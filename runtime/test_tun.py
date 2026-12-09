@@ -1,0 +1,169 @@
+"""All programs mode, without Windows: a fake elevated helper speaks the same protocol."""
+import asyncio
+import json
+import os
+import socket
+import tempfile
+import threading
+import unittest
+import unittest.mock
+from pathlib import Path
+
+import tun
+from proxy import Proxy
+from split_app import SplitProxy
+
+
+class FakeHelper:
+    """Stands in for tun_helper.py running elevated: no UAC prompt, no sing-box."""
+
+    def __init__(self, behaviour="ok"):
+        self.behaviour, self.config, self.stopped = behaviour, None, threading.Event()
+        self.socket = None
+
+    def __call__(self, executable, parameters):
+        if self.behaviour == "declined":
+            raise ValueError("Administrator approval was declined.")
+        port, nonce = parameters.split()[-2:]
+        threading.Thread(target=self.run, args=(int(port), nonce), daemon=True).start()
+
+    def run(self, port, nonce):
+        self.socket = socket.create_connection(("127.0.0.1", port))
+        stream = self.socket.makefile("rwb")
+
+        def tell(message):
+            stream.write(json.dumps(message).encode() + b"\n")
+            stream.flush()
+
+        tell({"hello": nonce})
+        self.config = json.loads(stream.readline())["config"]
+        if self.behaviour == "fails":
+            tell({"error": "sing-box stopped while starting.", "log": ["FATAL start service: open tun: access denied"]})
+            return
+        tell({"ok": True})
+        if self.behaviour == "exits":
+            tell({"error": "sing-box exited (code 1).", "log": ["ERROR network unreachable"]})
+            return
+        if stream.readline():
+            tell({"stopped": True})
+        self.stopped.set()
+
+
+class TunTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        exe = Path(self.folder.name) / "sing-box.exe"
+        exe.write_bytes(b"stand-in for sing-box")
+        self.patches = [unittest.mock.patch.object(tun, "SING_BOX", exe),
+                        unittest.mock.patch.object(tun, "SING_BOX_SHA256", tun.file_sha256(exe))]
+        for p in self.patches:
+            p.start()
+
+    async def asyncTearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.folder.cleanup()
+
+    def test_config(self):
+        config = tun.build_config("198.51.100.7", ("192.0.2.20",), 1080, (b"pap", b"secret"))
+        inbound = config["inbounds"][0]
+        self.assertEqual(inbound["type"], "tun")
+        self.assertTrue(inbound["auto_route"] and inbound["strict_route"])
+        # The tunnel to the Host and the Direct IPs must never enter the adapter (loops).
+        self.assertIn("198.51.100.7/32", inbound["route_exclude_address"])
+        self.assertIn("192.0.2.20/32", inbound["route_exclude_address"])
+        host = config["outbounds"][0]
+        self.assertEqual((host["type"], host["server"], host["server_port"]), ("socks", "127.0.0.1", 1080))
+        self.assertEqual((host["username"], host["password"]), ("pap", "secret"))
+        self.assertEqual(config["route"]["final"], "host")
+        self.assertEqual(config["dns"]["servers"][0]["detour"], "host")
+        self.assertEqual(config["dns"]["strategy"], "ipv4_only")
+        actions = [rule.get("action") or rule.get("outbound") for rule in config["route"]["rules"]]
+        self.assertLess(actions.index("sniff"), actions.index("hijack-dns"))
+        self.assertIn({"protocol": "quic", "action": "reject"}, config["route"]["rules"])
+
+    async def test_start_and_stop(self):
+        helper = FakeHelper()
+        mode = tun.TunMode(launcher=helper)
+        await mode.start({"log": {"level": "warn"}})
+        self.assertTrue(mode.running)
+        self.assertEqual(helper.config, {"log": {"level": "warn"}})
+        await mode.stop()
+        self.assertFalse(mode.running)
+        self.assertTrue(helper.stopped.wait(5))
+        self.assertEqual(mode.failure, "")
+        # Nothing with the configuration (and its SOCKS5 password) was written to disk.
+        self.assertEqual(os.listdir(self.folder.name), ["sing-box.exe"])
+
+    async def test_declined_prompt(self):
+        mode = tun.TunMode(launcher=FakeHelper("declined"))
+        with self.assertRaisesRegex(ValueError, "declined"):
+            await mode.start({})
+        self.assertFalse(mode.running)
+
+    async def test_start_failure_shows_sing_box_log(self):
+        mode = tun.TunMode(launcher=FakeHelper("fails"))
+        with self.assertRaisesRegex(ValueError, "access denied"):
+            await mode.start({})
+        self.assertFalse(mode.running)
+
+    async def test_unexpected_exit_is_reported(self):
+        mode = tun.TunMode(launcher=FakeHelper("exits"))
+        await mode.start({})
+        await asyncio.wait_for(mode.watch, 5)
+        self.assertFalse(mode.running)
+        self.assertIn("network unreachable", mode.failure)
+
+    async def test_wrong_sing_box_file_is_refused(self):
+        tun.SING_BOX.write_bytes(b"tampered")
+        mode = tun.TunMode(launcher=FakeHelper())
+        with self.assertRaisesRegex(ValueError, "not the expected file"):
+            await mode.start({})
+
+    async def test_local_all_programs_mode(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            host = Proxy(Path(a), main_port=0)
+            await host.start("main")
+            port = host.listener.sockets[0].getsockname()[1]
+            helper = FakeHelper()
+            local = SplitProxy(Path(b), native=object(), tun=tun.TunMode(launcher=helper),
+                               main_ip="127.0.0.1", main_port=port, local_port=0)
+            local.routes.port = 0
+            local.settings.start = lambda: self.fail("All programs mode must not switch the Windows proxy")
+            try:
+                status = await local.start("end", host.code, "all")
+                self.assertEqual((status["running"], status["mode"]), (True, "all"))
+                socks_port = local.listener.sockets[0].getsockname()[1]
+                self.assertEqual(helper.config["outbounds"][0]["server_port"], socks_port)
+                self.assertIn("127.0.0.1/32", helper.config["inbounds"][0]["route_exclude_address"])
+                self.assertEqual(local.preferences["mode"], "all")
+                await local.stop()
+                self.assertTrue(helper.stopped.wait(5))
+            finally:
+                await local.shutdown()
+                await host.stop()
+
+    async def test_local_stops_when_sing_box_exits(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            host = Proxy(Path(a), main_port=0)
+            await host.start("main")
+            port = host.listener.sockets[0].getsockname()[1]
+            local = SplitProxy(Path(b), native=object(), tun=tun.TunMode(launcher=FakeHelper("exits")),
+                               main_ip="127.0.0.1", main_port=port, local_port=0)
+            local.routes.port = 0
+            try:
+                await local.start("end", host.code, "all")
+                for _ in range(50):
+                    if not local.status()["running"]:
+                        break
+                    await asyncio.sleep(0.1)
+                status = local.status()
+                self.assertFalse(status["running"])   # not "Running" while traffic leaks out
+                self.assertIn("network unreachable", status["last"])
+            finally:
+                await local.shutdown()
+                await host.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

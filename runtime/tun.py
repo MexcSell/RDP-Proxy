@@ -1,0 +1,233 @@
+"""All programs mode on Local.
+
+A virtual network adapter (sing-box with its built-in Wintun driver) takes every
+program's TCP and UDP traffic and hands it to Local's SOCKS5 server, which sends it
+through the tunnel to the Host. Creating the adapter needs administrator rights, so
+sing-box runs under tun_helper.py in a separate, elevated process:
+
+  this program  --(loopback socket: config, then "stop")-->  tun_helper.py (elevated)
+                                                               `-- sing-box.exe (job object)
+
+The configuration, which contains the SOCKS5 password, travels only over that socket.
+When this program exits or crashes, the socket closes and the helper stops sing-box,
+which removes the adapter and its routes.
+"""
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import secrets
+import socket
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SING_BOX = HERE / "sing-box" / "sing-box.exe"
+# sing-box 1.14.8, windows-amd64 release (GitHub SagerNet/sing-box). The helper refuses
+# to run any other file, because it runs with administrator rights.
+SING_BOX_SHA256 = "3d017d140f8036abbadb1d66da82511a79db26312e46b2df03f19ec89f5cec1f"
+
+ADAPTER = "PairedAppProxy"
+# 198.18.0.0/15 is reserved for benchmarking, so it can't clash with real networks.
+ADAPTER_ADDRESS = "198.18.0.1/30"
+DNS_SERVER = "1.1.1.1"  # Reached over TCP through the Host, so lookups leave from the Host.
+# Kept off the adapter: they stay on Local's own network (the Host refuses them anyway).
+LOCAL_NETWORKS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+                  "100.64.0.0/10", "224.0.0.0/4", "255.255.255.255/32"]
+START_TIMEOUT = 120  # The administrator prompt waits for the user.
+
+
+def build_config(main_ip, direct_ips, socks_port, socks_auth):
+    """sing-box 1.14 configuration for All programs mode."""
+    user, password = (x.decode() for x in socks_auth)
+    exclude = [f"{main_ip}/32", *(f"{ip}/32" for ip in direct_ips), *LOCAL_NETWORKS]
+    return {
+        "log": {"level": "warn", "timestamp": True},
+        "dns": {
+            "servers": [{"type": "tcp", "tag": "host-dns", "server": DNS_SERVER, "detour": "host"}],
+            "strategy": "ipv4_only",  # The Host carries IPv4 only.
+        },
+        "inbounds": [{
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": ADAPTER,
+            "address": [ADAPTER_ADDRESS],  # No IPv6 address: strict_route makes IPv6 unreachable.
+            "auto_route": True,
+            "strict_route": True,
+            # The tunnel to the Host, the Direct IPs and local networks keep their own routes.
+            "route_exclude_address": exclude,
+        }],
+        "outbounds": [
+            {"type": "socks", "tag": "host", "server": "127.0.0.1", "server_port": socks_port,
+             "version": "5", "username": user, "password": password},
+            {"type": "direct", "tag": "direct"},
+        ],
+        "route": {
+            "auto_detect_interface": True,
+            "final": "host",
+            "rules": [
+                # Traffic to the adapter's own address would loop.
+                {"ip_cidr": [ADAPTER_ADDRESS.split("/")[0] + "/32"], "action": "reject", "method": "drop"},
+                {"action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
+                # Windows LAN discovery and multicast have no use on the Internet.
+                {"network": "udp", "port": [135, 137, 138, 139, 5353], "action": "reject"},
+                {"ip_cidr": ["224.0.0.0/3"], "action": "reject"},
+                # QUIC (HTTP/3) is refused so browsers fall back to TCP, which the tunnel
+                # carries far better than UDP-inside-TCP.
+                {"protocol": "quic", "action": "reject"},
+                # ping can't go through a SOCKS5 proxy; it uses Local's own connection.
+                {"network": "icmp", "outbound": "direct"},
+            ],
+        },
+    }
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def run_elevated(executable, parameters):
+    """Start a hidden process with administrator rights (shows the UAC prompt)."""
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    class ShellExecuteInfo(ct.Structure):
+        _fields_ = [("cbSize", wt.DWORD), ("fMask", wt.ULONG), ("hwnd", wt.HWND),
+                    ("lpVerb", wt.LPCWSTR), ("lpFile", wt.LPCWSTR), ("lpParameters", wt.LPCWSTR),
+                    ("lpDirectory", wt.LPCWSTR), ("nShow", ct.c_int), ("hInstApp", wt.HINSTANCE),
+                    ("lpIDList", ct.c_void_p), ("lpClass", wt.LPCWSTR), ("hkeyClass", wt.HKEY),
+                    ("dwHotKey", wt.DWORD), ("hIconOrMonitor", wt.HANDLE), ("hProcess", wt.HANDLE)]
+
+    SEE_MASK_NOCLOSEPROCESS, SW_HIDE, ERROR_CANCELLED = 0x40, 0, 1223
+    shell = ct.WinDLL("shell32", use_last_error=True)
+    shell.ShellExecuteExW.argtypes = [ct.POINTER(ShellExecuteInfo)]
+    shell.ShellExecuteExW.restype = wt.BOOL
+    info = ShellExecuteInfo(cbSize=ct.sizeof(ShellExecuteInfo),
+                            # python.exe gets its own (hidden) console, which tun_helper.py
+                            # needs to stop sing-box with Ctrl+Break.
+                            fMask=SEE_MASK_NOCLOSEPROCESS,
+                            lpVerb="runas", lpFile=str(executable), lpParameters=parameters,
+                            lpDirectory=str(HERE), nShow=SW_HIDE)
+    if not shell.ShellExecuteExW(ct.byref(info)):
+        error = ct.get_last_error()
+        if error == ERROR_CANCELLED:
+            raise ValueError("Administrator approval was declined. All programs mode needs it to create the network adapter.")
+        raise ct.WinError(error)
+    if info.hProcess:
+        ct.WinDLL("kernel32").CloseHandle(wt.HANDLE(info.hProcess))
+
+
+class TunMode:
+    """Starts and stops the elevated sing-box helper."""
+
+    def __init__(self, launcher=None, on_exit=None):
+        self.launcher = launcher or run_elevated   # replaced in tests
+        self.on_exit = on_exit                     # called when sing-box stops on its own
+        self.reader = self.writer = None
+        self.watch = None
+        self.failure = ""
+
+    @property
+    def running(self):
+        return self.writer is not None
+
+    async def start(self, config):
+        if self.running:
+            return
+        if not SING_BOX.exists():
+            raise ValueError("sing-box.exe is missing from the runtime\\sing-box folder.")
+        if file_sha256(SING_BOX) != SING_BOX_SHA256:
+            raise ValueError("runtime\\sing-box\\sing-box.exe is not the expected file. Restore it from the original ZIP.")
+        self.failure = ""
+        nonce = secrets.token_hex(16)
+        connected = asyncio.get_running_loop().create_future()
+
+        async def accept(reader, writer):
+            if connected.done():
+                writer.close()
+                return
+            try:
+                hello = json.loads(await asyncio.wait_for(reader.readline(), 10))
+            except (ValueError, TimeoutError, OSError):
+                writer.close()
+                return
+            if not secrets.compare_digest(str(hello.get("hello", "")), nonce):
+                writer.close()
+                return
+            connected.set_result((reader, writer))
+
+        server = await asyncio.start_server(accept, "127.0.0.1", 0, family=socket.AF_INET)
+        port = server.sockets[0].getsockname()[1]
+        python = Path(sys.executable).with_name("python.exe")  # console build: needed for Ctrl+Break
+        helper = HERE / "tun_helper.py"
+        writer = None
+        try:
+            # The prompt blocks this thread until the user answers. If Start is cancelled
+            # meanwhile, the helper later finds the port closed and exits.
+            await asyncio.to_thread(self.launcher, python, f'-I "{helper}" {port} {nonce}')
+            async with asyncio.timeout(START_TIMEOUT):
+                reader, writer = await connected
+            server.close()
+            writer.write(json.dumps({"config": config}).encode() + b"\n")
+            await writer.drain()
+            async with asyncio.timeout(30):
+                answer = json.loads(await reader.readline() or b"{}")
+            if not answer.get("ok"):
+                raise ValueError(describe(answer, "All programs mode could not start."))
+        except BaseException as exc:
+            if writer is not None:
+                writer.close()  # The helper stops sing-box when the connection closes.
+            if isinstance(exc, TimeoutError):
+                raise ValueError("All programs mode did not start. Approve the administrator prompt, then try Start again.") from exc
+            raise
+        finally:
+            server.close()
+            if not connected.done():
+                connected.cancel()
+        self.reader, self.writer = reader, writer
+        self.watch = asyncio.create_task(self.watch_helper())
+
+    async def watch_helper(self):
+        """Report sing-box stopping on its own (the adapter is gone then)."""
+        try:
+            line = await self.reader.readline()
+            answer = json.loads(line) if line else {}
+            if not answer.get("stopped"):
+                self.failure = describe(answer, "All programs mode stopped unexpectedly.")
+        except (ValueError, OSError):
+            self.failure = "All programs mode stopped unexpectedly."
+        finally:
+            writer, self.writer, self.reader = self.writer, None, None
+            if writer is not None:
+                writer.close()
+            if self.failure and self.on_exit is not None:
+                self.on_exit()
+
+    async def stop(self):
+        writer, watch = self.writer, self.watch
+        if writer is None:
+            return
+        with contextlib.suppress(OSError, RuntimeError):
+            writer.write(b'{"stop": true}\n')
+            await writer.drain()
+        # The helper answers "stopped" once sing-box has removed the adapter and routes.
+        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(watch), 15)
+        self.failure = ""
+        if not watch.done():
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+
+def describe(answer, fallback):
+    text = str(answer.get("error") or fallback)
+    log = [line for line in answer.get("log", []) if line.strip()][-3:]
+    if log:
+        text += " sing-box: " + " | ".join(line.strip()[-200:] for line in log)
+    return text[:700]

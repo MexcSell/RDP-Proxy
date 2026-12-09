@@ -13,9 +13,9 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(p.status()["main_ip"], "")
             self.assertEqual(p.status()["main"], "")
             self.assertEqual(p.status()["direct_ips"], ())
-            for role in ("main", "end"):
-                with self.assertRaisesRegex(ValueError, "main computer's IPv4 address"):
-                    asyncio.run(p.start(role))
+            # Local can't start without a Host IP.
+            with self.assertRaisesRegex(ValueError, "Enter the Host IP"):
+                asyncio.run(p.start("end"))
             for bad in ("", "  ", "0.0.0.0", "224.0.0.1"):
                 with self.assertRaises(ValueError):
                     asyncio.run(p.configure(bad, ""))
@@ -44,6 +44,27 @@ class SettingsTest(unittest.TestCase):
             restored.listener = object()
             with self.assertRaises(ValueError):
                 asyncio.run(restored.configure('192.0.2.11', ''))
+
+    def test_host_starts_without_address_and_remembers_role(self):
+        async def run(folder):
+            p = SplitProxy(Path(folder), native=object(), main_port=0)
+            status = await p.start("main")
+            try:
+                self.assertTrue(status["running"])
+                self.assertEqual(p.listener.sockets[0].getsockname()[0], "0.0.0.0")
+            finally:
+                await p.shutdown()
+            return SplitProxy(Path(folder), native=object())
+        with tempfile.TemporaryDirectory() as folder:
+            again = asyncio.run(run(folder))
+            self.assertEqual(again.preferences["role"], "main")
+
+    def test_mode_is_validated_and_defaults_to_browser(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p = SplitProxy(Path(folder), native=object())
+            self.assertEqual(p.status()["mode"], "browser")
+            with self.assertRaisesRegex(ValueError, "Edge & Chrome or All programs"):
+                asyncio.run(p.start("end", mode="everything"))
 
 if __name__ == '__main__':
     unittest.main()

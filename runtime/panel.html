@@ -5,37 +5,39 @@
 <header><h1>Start / Stop Proxy</h1><span id="status" role="status">Opening</span></header>
 <section class="card">
 <fieldset id="roles"><legend>This computer</legend><div class="choices">
-<label><input type="radio" name="role" value="main">Main computer<small>Provides the Internet connection</small></label>
-<label><input type="radio" name="role" value="end" checked>End computer<small>Runs the apps that use the proxy</small></label>
+<label><input type="radio" name="role" value="main">Host<small>Shares its Internet connection</small></label>
+<label><input type="radio" name="role" value="end" checked>Local<small>Uses the Host's connection</small></label>
 </div></fieldset>
-<div id="mainFields" hidden><div class="address"><span>Main listener</span><strong id="mainAddr"></strong></div>
+<div id="mainFields" hidden><div class="row"><span>Host listener</span><strong id="mainAddr"></strong></div>
 <div id="pairBox" hidden><button class="secondary" id="reveal">Show pairing code</button>
-<div id="secretBox" hidden><label for="secret">Share privately with the end computer</label>
+<div id="secretBox" hidden><label for="secret">Share privately with Local</label>
 <textarea id="secret" readonly rows="2" spellcheck="false"></textarea><button class="secondary" id="copy">Copy pairing code</button></div></div></div>
-<div id="endFields"><div id="inputBox"><label for="pair">Main computer’s pairing code</label>
-<input id="pair" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the code from the main computer"></div>
-<div class="address"><span>HTTP and HTTPS</span><strong id="viaAddr"></strong></div>
-<div class="address"><span>Direct connection</span><strong id="directAddr"></strong></div></div>
-<div class="address-controls"><button class="secondary" id="editAddresses" disabled>Edit addresses</button><small id="editHint">Stop the proxy to change addresses.</small></div>
+<div id="endFields">
+<fieldset id="modes"><legend>Route</legend><div class="choices">
+<label><input type="radio" name="mode" value="browser" checked>Edge &amp; Chrome<small>Browsers that use the Windows proxy</small></label>
+<label><input type="radio" name="mode" value="all">All programs<small>All TCP and UDP traffic (admin approval)</small></label>
+</div></fieldset>
+<div id="inputBox"><label for="pair">Host pairing code</label>
+<input id="pair" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the code from the Host"></div>
+<div id="addressView"><div class="row"><span>Host IP</span><strong id="viaAddr"></strong></div>
+<div class="row"><span>Direct IP</span><strong id="directAddr"></strong></div>
+<div class="address-controls"><button class="secondary" id="editAddresses" disabled>Edit addresses</button><small id="editHint">Stop the proxy to change addresses.</small></div></div>
 <div id="addressEditor" hidden>
-<label for="mainIp">Main computer IPv4 address</label>
-<input type="text" id="mainIp" spellcheck="false" autocomplete="off" maxlength="15" placeholder="The main computer's public IPv4 address">
-<label for="directIps">Direct connection IPv4 addresses</label>
-<textarea id="directIps" rows="4" spellcheck="false" maxlength="1500" placeholder="One IP address per line"></textarea>
-<small>Enter the same main address on both computers. Direct addresses are optional, one per line; other protocols remain direct.</small>
+<label for="mainIp">Host IP</label>
+<input type="text" id="mainIp" spellcheck="false" autocomplete="off" maxlength="15" placeholder="The Host's public IPv4 address">
+<label for="directIps">Direct IP (It does not go through the Host IP.)</label>
+<textarea id="directIps" rows="2" spellcheck="false" maxlength="1500" placeholder="Optional · one IPv4 address per line"></textarea>
 <div class="address-controls"><button id="saveAddresses">Save addresses</button><button class="secondary" id="cancelAddresses">Cancel</button></div>
-</div>
+</div></div>
 <div class="actions"><button id="start" disabled>Start proxy</button><button class="stop" id="stop" disabled>Stop proxy</button><button class="secondary" id="check" hidden>Check exit IP</button><button class="secondary" id="terminal" hidden>Open routed terminal</button></div>
 <p id="message" class="message" role="status" aria-live="polite" hidden></p><p id="stats" hidden></p>
 </section>
 <details><summary>Setup and connection help</summary>
-<ol><li><b>On both computers</b>, enter the main computer's IPv4 address under <b>Edit addresses</b>. The panel asks for it on first use.</li>
-<li><b>On Main</b>, run this program on the Windows host or Hyper-V guest that owns the configured main IP address. Choose <b>Main computer</b>, click <b>Start proxy</b>, then copy the pairing code.</li>
-<li><b>Allow the incoming connection.</b> Allow inbound TCP <code>8443</code> on Main. Restrict the firewall rule to the end site's public Internet IP when possible. If an upstream router handles inbound traffic, forward that port to Main. The included setup guide gives the Windows steps.</li>
-<li><b>On End</b>, choose <b>End computer</b>, paste the pairing code and click <b>Start proxy</b>. The code is remembered after the first successful connection.</li>
-<li>Open a new page in Edge or Chrome using Windows proxy settings. Visit <code>https://api.ipify.org</code> to see the address that the website sees. The <b>Check exit IP</b> button tests the tunnel itself.</li>
-<li>Use <b>Stop proxy</b> to restore the end PC's previous Windows proxy settings. New connections pick up the change. Direct connection exceptions match URLs containing a configured literal IP, on any port.</li></ol>
-<p>For command-line tools such as curl, use <b>Open routed terminal</b>. For MuMuPlayer, see the Wi-Fi setup in README.txt. The tunnel supports public IPv4 destinations.</p>
+<ol><li><b>On the Host</b>, choose <b>Host</b> and click <b>Start proxy</b>, then copy the pairing code. The Host needs no address settings.</li>
+<li><b>Allow the incoming connection.</b> Allow inbound TCP <code>8443</code> on the Host, ideally only from Local's public IP. If a router is in front of the Host, forward that port to it.</li>
+<li><b>On Local</b>, choose <b>Local</b>, enter the <b>Host IP</b> (and any <b>Direct IP</b>) under <b>Edit addresses</b>, paste the pairing code and click <b>Start proxy</b>.</li>
+<li><b>Route</b>: <b>Edge &amp; Chrome</b> switches the Windows proxy setting. <b>All programs</b> sends every program, including UDP, through the Host and asks for administrator approval at each start.</li></ol>
+<p><b>Check exit IP</b> tests the tunnel. For command-line tools in Edge &amp; Chrome mode, use <b>Open routed terminal</b>. See README.txt for MuMuPlayer.</p>
 </details>
 <footer><span>Closing this tab keeps the proxy running.</span><button id="quit" class="link">Exit program</button></footer>
 </main></body></html>
