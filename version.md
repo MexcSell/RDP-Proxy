@@ -1,0 +1,100 @@
+# Version
+
+**Current version: 0.1.0** (2026-12-09)
+
+The source code contains no version string, so this file is the only record of
+the version number.
+
+## 0.1.0 (2026-12-09)
+
+This is the first versioned snapshot of Paired App Proxy. README.txt mentions
+an earlier, unversioned build of the program. This version can run on End
+while the earlier build keeps running on Main.
+
+### Features
+
+* Main and End roles started from one launcher, `Open-Proxy.cmd`, with a
+  browser control panel on `127.0.0.1`. The program preselects the role by
+  checking whether this PC owns the main IP.
+* TLS 1.3 tunnel on TCP 8443. A self-signed P-256 certificate is pinned
+  through a `PAIR1-` pairing code, which also carries a 256-bit access token.
+* Main connects only to public IPv4 destinations, and from the main IP.
+* End starts a SOCKS5 server (`127.0.0.1:1080`) and an HTTP proxy with PAC
+  scripts (`127.0.0.1:18768`). The SOCKS5 server requires a password that
+  changes at every launch. The HTTP proxy accepts only programs running as
+  the same Windows user.
+* **Start** and **Stop** switch the current user's Windows LAN proxy setting
+  to the PAC script and back. After a crash, the previous settings are
+  restored at the next launch.
+* No IP addresses are built in. The user enters the main IP, and optionally
+  a list of direct-connection IPv4 addresses that skip the tunnel, in the
+  control panel. The panel asks for them on first use, and Start stays
+  disabled until the main IP is set.
+* **Check exit IP** looks up the tunnel's public address through api.ipify.org.
+* **Open routed terminal** opens a Command Prompt with the proxy environment
+  variables set. The direct IPs are not put in its environment.
+* A PAC endpoint for MuMuPlayer and other Android emulators
+  (`http://10.0.2.2:18768/mumu.pac`).
+* Saved secrets and addresses, and the control panel link, are encrypted
+  with Windows DPAPI.
+* Only one copy runs per user. Launching the program again reopens the
+  control panel.
+* **Cancel start** stops a start that is still connecting.
+
+### Upgrading from the earlier build
+
+The earlier build had the main and direct addresses built in. This version
+has none. If a PC never saved addresses through **Edit addresses**, enter
+them once after upgrading. Addresses that were already saved in
+`addresses.json` are kept: the file is converted to the encrypted
+`addresses.bin` and then deleted.
+
+The SOCKS5 port on End (1080) now requires a password that only the program
+knows. Any app that was set up by hand to use `127.0.0.1:1080` directly
+stops working. Use the Windows proxy setting or the routed terminal instead.
+
+### Bundled components
+
+| Component | Version |
+|---|---|
+| CPython, embeddable package, Windows x64 | 3.14.10 |
+| cryptography | 51.0.0 |
+| cffi | 2.1.1 |
+| pycparser | 3.12 |
+| h11 | 0.16.0 |
+
+### Verification
+
+Tested on Linux, not with the bundled Windows runtime:
+
+* `node runtime/test_panel.js` passes (Node 24).
+* `python -m unittest test_address_settings test_panel_cancel test_local_access`
+  passes all 12 tests (Python 3.12, h11 0.16.0, current cryptography). The
+  tests check that:
+  * no addresses are built in, Start is refused and the panel asks for an
+    address until one is saved;
+  * invalid main addresses such as `0.0.0.0` are rejected;
+  * the SOCKS5 server refuses clients with no password, a wrong password or
+    the previous launch's password;
+  * the HTTP proxy serves this user and refuses another Linux user;
+  * plain `addresses.json` is converted and deleted, and an unreadable file
+    makes the panel ask for the addresses again;
+  * the routed terminal's environment contains no direct IPs.
+* A loopback smoke test of Main and End passed. A wrong pairing code was
+  rejected, the correct code paired, and Main refused a private destination
+  (SOCKS reply code 2).
+* An end-to-end loopback test passed through the HTTP helper, the
+  password-protected SOCKS5 server and the tunnel. With the correct
+  password, the request reached Main. With a wrong one, it was refused on
+  End and never reached Main.
+
+Not run in this version: anything on Windows, including the launcher, the
+WinINet proxy switching, DPAPI, the routed terminal, the Windows same-user
+lookup in `peer.py` and the bundled Python 3.14 runtime. Real Internet
+traffic through Main was also not run.
+
+### Known limitations
+
+See *Known limitations* in [readme.md](readme.md). The one users notice most
+is that LAN and intranet websites do not load in the browser while End is
+started.
