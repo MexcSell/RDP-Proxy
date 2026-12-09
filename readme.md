@@ -240,6 +240,13 @@ runtime\
   python*.dll, python314.zip  Embedded CPython 3.14 for Windows x64
 ```
 
+`runtime/sing-box/sing-box.exe` is stored with Git LFS. Install Git LFS
+(`git lfs install`) before cloning, or run `git lfs pull` after cloning.
+Without it the file is a small text pointer, and All programs mode refuses to
+start because its SHA-256 does not match. A GitHub "Download ZIP" contains
+the real file only if the repository's "Include Git LFS objects in archives"
+setting is on.
+
 ### Tunnel protocol (`PAP1`)
 
 After the TLS handshake, Local sends `PAP1` + 32-byte token + one opcode byte,

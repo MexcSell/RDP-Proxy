@@ -37,6 +37,8 @@ All programs mode needs a Host of this version, and the roles were renamed.
 * Bundled `runtime\sing-box\` (sing-box.exe, 82 MB, GPL-3.0-or-later, with
   LICENSE and NOTICE.txt). The elevated helper only runs the file with the
   pinned SHA-256.
+* `sing-box.exe` is stored in Git LFS (`.gitattributes`). Clone with Git LFS
+  installed, or run `git lfs pull`, to get the real file.
 
 ### Faster
 
