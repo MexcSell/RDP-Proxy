@@ -39,6 +39,13 @@ All programs mode needs a Host of this version, and the roles were renamed.
   pinned SHA-256.
 * `sing-box.exe` is stored in Git LFS (`.gitattributes`). Clone with Git LFS
   installed, or run `git lfs pull`, to get the real file.
+* If `sing-box.exe` is missing or wrong (such as the Git LFS pointer in a
+  clone without Git LFS or a GitHub ZIP), All programs mode now downloads the
+  official 1.14.8 release archive through the Host at Start, instead of
+  stopping with "not the expected file". The archive and `sing-box.exe` must
+  both match pinned SHA-256 values; the panel shows the download progress.
+* Network speed in the control panel while running: ↓ download and ↑ upload
+  through the tunnel, updated every second, with totals since launch.
 
 ### Faster
 
@@ -56,7 +63,7 @@ All programs mode needs a Host of this version, and the roles were renamed.
 
 Tested on Linux with Python 3.12, not with the bundled Windows runtime:
 
-* 28 Python tests and the control panel test pass. They include a real Host
+* 31 Python tests and the control panel test pass. They include a real Host
   and Local on loopback (TCP, UDP, warm pool, optimistic connect, an older
   Host without UDP), and All programs mode with a fake elevated helper
   (including stopping when sing-box exits on its own).
@@ -67,6 +74,10 @@ Tested on Linux with Python 3.12, not with the bundled Windows runtime:
 * The sing-box configuration was written against the 1.14.8 documentation and
   compared with v2rayN's Windows TUN template. It has **not** been run: this
   environment can't run sing-box or Windows.
+
+The sing-box download was run once against the real GitHub release (the
+pinned hashes match); its route through Local's HTTP proxy and the Host was
+tested with a stand-in proxy.
 
 Not run: anything on Windows, in particular the UAC prompt, `tun_helper.py`,
 sing-box with the generated configuration, the virtual adapter's routes and

@@ -15,7 +15,9 @@ button{color:#fff;background:#116a56;border:1px solid transparent;border-radius:
 .stop,.secondary{background:#fff;color:#344c52;border-color:#adc1bc}.stop:enabled{color:#953b2a;border-color:#c79788}
 #pairBox,#secretBox{margin-top:8px}
 .message{background:#eaf5f0;color:#174e40;padding:7px 10px;border-radius:6px;font-size:13px;line-height:1.4;margin:10px 0 0}.message.error{background:#fbece7;color:#813521}
-#stats{font-size:12px;margin:6px 0 0}
+#speed{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 18px;margin:10px 0 0;padding:7px 10px;background:#f1f4f4;border-radius:7px}
+.rate{font-size:16px;font-weight:650;color:#34454b}.rate b{font-family:ui-monospace,Consolas,monospace;font-weight:650;color:#172a32;display:inline-block;min-width:7.5ch}
+#stats{font-size:12px;margin:0;color:#516368}
 .address-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}.address-controls small,#addressEditor small{margin:0}
 #addressEditor{margin-top:8px;padding:8px 10px;background:#f1f4f4;border-radius:7px}#addressEditor .address-controls{margin-top:0}
 details{margin:10px 0;padding:7px 14px;font-size:13px;line-height:1.45}summary{font-weight:600;cursor:pointer}ol{padding-left:20px;margin:6px 0}li{margin:4px 0}details p{margin:6px 0}

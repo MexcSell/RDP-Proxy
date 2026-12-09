@@ -54,6 +54,11 @@ HTTP proxy + PAC  :18768         │
     a virtual network adapter that takes all TCP and UDP traffic into the
     SOCKS5 server. **Stop** removes it. The Windows proxy setting is not
     touched.
+* **Speed**: while running, the panel shows ↓ download and ↑ upload speed
+  (in Kbps or Mbps, updated every second) and the totals since launch. They
+  count the data this PC receives and sends through the tunnel, so a Direct
+  IP and other traffic that stays on Local's own connection are not included.
+  On the Host, ↑ is what it sends to Local.
 * While Local is stopped, the HTTP helper keeps running and sends traffic
   directly. Clients that still point at it, such as an Android emulator,
   keep working, but they use Local's own Internet connection.
@@ -196,7 +201,9 @@ helper's memory.
     each connection and refuse it (HTTP 403) unless that process runs as the
     same Windows user (or as LocalSystem).
 * **All programs mode.** The elevated helper refuses to run any
-  `sing-box.exe` whose SHA-256 differs from the bundled 1.14.8 release. It
+  `sing-box.exe` whose SHA-256 differs from the bundled 1.14.8 release. A
+  missing or different file is replaced only by a download whose archive and
+  `sing-box.exe` both match pinned SHA-256 values. It
   receives its configuration only from the program that started it (a
   one-time value on its command line) and puts sing-box in a Windows job
   object, so sing-box ends if the helper ends. If the program exits or
@@ -242,10 +249,14 @@ runtime\
 
 `runtime/sing-box/sing-box.exe` is stored with Git LFS. Install Git LFS
 (`git lfs install`) before cloning, or run `git lfs pull` after cloning.
-Without it the file is a small text pointer, and All programs mode refuses to
-start because its SHA-256 does not match. A GitHub "Download ZIP" contains
-the real file only if the repository's "Include Git LFS objects in archives"
-setting is on.
+Without it the file is a small text pointer. A GitHub "Download ZIP" also
+has only the pointer unless the repository's "Include Git LFS objects in
+archives" setting is on. In that case the first All programs Start downloads
+the official sing-box 1.14.8 release archive (about 32 MB) through the Host,
+checks the archive's and `sing-box.exe`'s SHA-256 against the values in
+`tun.py`, and installs `sing-box.exe` into `runtime\sing-box`. The panel
+shows the progress. If the download fails, the error names the archive to
+download by hand.
 
 ### Tunnel protocol (`PAP1`)
 

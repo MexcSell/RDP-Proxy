@@ -19,7 +19,11 @@ import json
 import os
 import secrets
 import socket
+import ssl
 import sys
+import threading
+import urllib.request
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -27,6 +31,13 @@ SING_BOX = HERE / "sing-box" / "sing-box.exe"
 # sing-box 1.14.8, windows-amd64 release (GitHub SagerNet/sing-box). The helper refuses
 # to run any other file, because it runs with administrator rights.
 SING_BOX_SHA256 = "3d017d140f8036abbadb1d66da82511a79db26312e46b2df03f19ec89f5cec1f"
+# Where a missing or wrong sing-box.exe is fetched from: the official release archive.
+# A copy from a Git clone without Git LFS, or from a GitHub "Download ZIP", has only a
+# small text pointer in place of sing-box.exe.
+RELEASE_URL = "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-windows-amd64.zip"
+RELEASE_SHA256 = "2d92eebbfe43cba7830eabac506309a97bf7ba6b2e8ba54543dc49baf3fb84f6"
+RELEASE_MEMBER = "sing-box-1.14.8-windows-amd64/sing-box.exe"
+RELEASE_MAX = 64 << 20
 
 ADAPTER = "PairedAppProxy"
 # 198.18.0.0/15 is reserved for benchmarking, so it can't clash with real networks.
@@ -92,6 +103,59 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+class Cancelled(Exception):
+    pass
+
+
+def fetch_sing_box(proxy_url=None, progress=None, cancel=None, url=None):
+    """Download the release archive and install sing-box.exe from it.
+
+    proxy_url sends the download through Local's HTTP proxy, so it leaves from the Host
+    like everything else. Both the archive and sing-box.exe must match their pinned
+    SHA-256, so a wrong file is never installed."""
+    url = url or RELEASE_URL
+    folder = SING_BOX.parent
+    archive = folder / "sing-box-download.zip.part"
+    unpacked = folder / "sing-box.exe.part"
+    handlers = [urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url} if proxy_url else {}),
+                urllib.request.HTTPSHandler(context=ssl.create_default_context())]
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        folder.mkdir(exist_ok=True)
+        digest = hashlib.sha256()
+        with opener.open(urllib.request.Request(url, headers={"User-Agent": "PairedAppProxy"}), timeout=30) as response, \
+                open(archive, "wb") as out:
+            total = int(response.headers.get("Content-Length") or 0)
+            done = 0
+            while block := response.read(1 << 18):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                done += len(block)
+                if done > RELEASE_MAX:
+                    raise ValueError("The sing-box download is larger than expected.")
+                digest.update(block)
+                out.write(block)
+                if progress is not None:
+                    progress(done, total)
+        if digest.hexdigest() != RELEASE_SHA256:
+            raise ValueError("The downloaded sing-box archive is not the expected file.")
+        digest = hashlib.sha256()
+        with zipfile.ZipFile(archive) as z, z.open(RELEASE_MEMBER) as source, open(unpacked, "wb") as out:
+            while block := source.read(1 << 20):
+                digest.update(block)
+                out.write(block)
+        if digest.hexdigest() != SING_BOX_SHA256:
+            raise ValueError("The downloaded sing-box.exe is not the expected file.")
+        os.replace(unpacked, SING_BOX)
+    finally:
+        archive.unlink(missing_ok=True)
+        unpacked.unlink(missing_ok=True)
+
+
+def sing_box_ok():
+    return SING_BOX.is_file() and file_sha256(SING_BOX) == SING_BOX_SHA256
+
+
 def run_elevated(executable, parameters):
     """Start a hidden process with administrator rights (shows the UAC prompt)."""
     import ctypes as ct
@@ -132,18 +196,42 @@ class TunMode:
         self.reader = self.writer = None
         self.watch = None
         self.failure = ""
+        self.progress = ""                         # shown in the panel while downloading
 
     @property
     def running(self):
         return self.writer is not None
 
-    async def start(self, config):
+    async def prepare(self, proxy_url=None):
+        """Make sure the pinned sing-box.exe is in place, downloading it if needed."""
+        if await asyncio.to_thread(sing_box_ok):
+            return
+        cancel = threading.Event()
+
+        def progress(done, total):
+            mb = 1 << 20
+            self.progress = (f"Downloading sing-box: {done / mb:.1f} of {total / mb:.1f} MB" if total
+                             else f"Downloading sing-box: {done / mb:.1f} MB")
+
+        self.progress = "Downloading sing-box (about 32 MB, once)..."
+        try:
+            await asyncio.to_thread(fetch_sing_box, proxy_url, progress, cancel)
+        except BaseException as exc:
+            cancel.set()  # Start was cancelled: the download thread stops at its next block.
+            if isinstance(exc, (OSError, ValueError, zipfile.BadZipFile, KeyError)):
+                raise ValueError(
+                    "runtime\\sing-box\\sing-box.exe is missing or not the expected file, and "
+                    f"downloading it failed ({str(exc)[:160] or type(exc).__name__}). Download "
+                    f"{RELEASE_URL.rsplit('/', 1)[1]} from {RELEASE_URL.rsplit('/', 1)[0]} "
+                    "and copy sing-box.exe from it into runtime\\sing-box.") from exc
+            raise
+        finally:
+            self.progress = ""
+
+    async def start(self, config, proxy_url=None):
         if self.running:
             return
-        if not SING_BOX.exists():
-            raise ValueError("sing-box.exe is missing from the runtime\\sing-box folder.")
-        if file_sha256(SING_BOX) != SING_BOX_SHA256:
-            raise ValueError("runtime\\sing-box\\sing-box.exe is not the expected file. Restore it from the original ZIP.")
+        await self.prepare(proxy_url)
         self.failure = ""
         nonce = secrets.token_hex(16)
         connected = asyncio.get_running_loop().create_future()

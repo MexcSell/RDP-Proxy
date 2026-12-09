@@ -59,5 +59,29 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   assert.equal(radios.mode.value,'all');
   assert.equal(nodes.terminal.hidden,true);
   assert.equal(nodes.check.hidden,false);
+  // Speed: two readings 2 s apart, 5 MB down and 125 kB up -> 20.0 Mbps and 500 Kbps.
+  Object.assign(state,{down:1000000, up:175000, clock:100});
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.speed.hidden,false);
+  assert.equal(nodes.down.textContent,'\u2013');            // one reading: no speed yet
+  Object.assign(state,{down:6000000, up:300000, clock:102});
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.down.textContent,'20.0 Mbps');
+  assert.equal(nodes.up.textContent,'500 Kbps');
+  assert.match(nodes.stats.textContent,/Total \u2193 6\.0 MB \u2191 0\.3 MB/);
+  // Totals reset (the program restarted): the old reading is not used for a speed.
+  Object.assign(state,{down:10, up:10, clock:103});
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.down.textContent,'20.0 Mbps');
+  state.running=false;
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.speed.hidden,true);
+  // While Start downloads sing-box, the panel shows the progress.
+  Object.assign(state,{starting:true, progress:'Downloading sing-box: 12.0 of 31.7 MB'});
+  await vm.runInContext('starting=true; refresh()',context);
+  assert.equal(nodes.message.textContent,'Downloading sing-box: 12.0 of 31.7 MB');
+  delete state.progress;
+  await vm.runInContext('refresh()',context);
+  assert.match(nodes.message.textContent,/administrator prompt/);
   console.log('Panel status compatibility and cancellation controls tests passed.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

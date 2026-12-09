@@ -30,7 +30,8 @@
 <div class="address-controls"><button id="saveAddresses">Save addresses</button><button class="secondary" id="cancelAddresses">Cancel</button></div>
 </div></div>
 <div class="actions"><button id="start" disabled>Start proxy</button><button class="stop" id="stop" disabled>Stop proxy</button><button class="secondary" id="check" hidden>Check exit IP</button><button class="secondary" id="terminal" hidden>Open routed terminal</button></div>
-<p id="message" class="message" role="status" aria-live="polite" hidden></p><p id="stats" hidden></p>
+<p id="message" class="message" role="status" aria-live="polite" hidden></p>
+<div id="speed" hidden><span class="rate" title="Download: data this computer receives through the tunnel">&darr; <b id="down">&ndash;</b></span><span class="rate" title="Upload: data this computer sends through the tunnel">&uarr; <b id="up">&ndash;</b></span><small id="stats"></small></div>
 </section>
 <details><summary>Setup and connection help</summary>
 <ol><li><b>On the Host</b>, choose <b>Host</b> and click <b>Start proxy</b>, then copy the pairing code. The Host needs no address settings.</li>

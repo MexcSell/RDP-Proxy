@@ -53,6 +53,9 @@ All programs
   calls, DNS). Windows shows an administrator prompt at every Start, because
   this mode creates a virtual network adapter (sing-box with Wintun).
   Stop or Exit program removes the adapter again.
+  If runtime\sing-box\sing-box.exe is missing or wrong (for example in a
+  copy downloaded from GitHub without Git LFS), the first Start downloads
+  it (about 32 MB) through the Host and checks it before use.
 
   TCP and UDP to Internet addresses     Through the Host
   <Direct IP>, the Host IP itself       Local's own connection

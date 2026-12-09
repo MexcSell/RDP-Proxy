@@ -1,5 +1,8 @@
 """All programs mode, without Windows: a fake elevated helper speaks the same protocol."""
 import asyncio
+import hashlib
+import http.server
+import io
 import json
 import os
 import socket
@@ -7,6 +10,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+import zipfile
 from pathlib import Path
 
 import tun
@@ -47,6 +51,35 @@ class FakeHelper:
         if stream.readline():
             tell({"stopped": True})
         self.stopped.set()
+
+
+def release_zip(exe_bytes):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        z.writestr(tun.RELEASE_MEMBER, exe_bytes)
+        z.writestr("sing-box-1.14.8-windows-amd64/LICENSE", "license")
+    return data.getvalue()
+
+
+class FakeProxyServer(http.server.ThreadingHTTPServer):
+    """An HTTP proxy that answers every request itself with the release archive."""
+
+    def __init__(self, body):
+        self.body, self.requests = body, []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(handler):
+                self.requests.append(handler.path)
+                handler.send_response(200)
+                handler.send_header("Content-Length", str(len(self.body)))
+                handler.end_headers()
+                handler.wfile.write(self.body)
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
 
 
 class TunTest(unittest.IsolatedAsyncioTestCase):
@@ -116,9 +149,46 @@ class TunTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_wrong_sing_box_file_is_refused(self):
         tun.SING_BOX.write_bytes(b"tampered")
-        mode = tun.TunMode(launcher=FakeHelper())
-        with self.assertRaisesRegex(ValueError, "not the expected file"):
-            await mode.start({})
+        helper = FakeHelper()
+        mode = tun.TunMode(launcher=helper)
+        with unittest.mock.patch.object(tun, "fetch_sing_box", side_effect=OSError("offline")):
+            with self.assertRaisesRegex(ValueError, "not the expected file.*offline.*copy sing-box.exe"):
+                await mode.start({})
+        self.assertIsNone(helper.socket)   # the helper never ran
+        self.assertEqual(mode.progress, "")
+
+    async def download(self, body, archive_hash=None):
+        """Replace sing-box.exe with an LFS pointer, then let prepare() fetch the release."""
+        exe = b"stand-in for sing-box"
+        proxy = FakeProxyServer(body)
+        tun.SING_BOX.write_bytes(b"version https://git-lfs.github.com/spec/v1\noid sha256:3d01\nsize 82584576\n")
+        try:
+            with unittest.mock.patch.object(tun, "RELEASE_SHA256", archive_hash or hashlib.sha256(body).hexdigest()), \
+                    unittest.mock.patch.object(tun, "RELEASE_URL", "http://example.invalid/sing-box.zip"):
+                await tun.TunMode(launcher=FakeHelper()).prepare(f"http://127.0.0.1:{proxy.server_port}")
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+        return proxy.requests, exe
+
+    async def test_missing_sing_box_is_downloaded_through_the_proxy(self):
+        requests, exe = await self.download(release_zip(b"stand-in for sing-box"))
+        self.assertEqual(requests, ["http://example.invalid/sing-box.zip"])  # sent to the proxy
+        self.assertEqual(tun.SING_BOX.read_bytes(), exe)
+        self.assertEqual(os.listdir(self.folder.name), ["sing-box.exe"])     # no partial files
+
+    async def test_download_with_wrong_archive_is_refused(self):
+        body = release_zip(b"stand-in for sing-box")
+        with self.assertRaisesRegex(ValueError, "downloading it failed.*archive is not the expected file"):
+            await self.download(body, archive_hash="0" * 64)
+        self.assertTrue(tun.SING_BOX.read_bytes().startswith(b"version https://git-lfs"))
+        self.assertEqual(os.listdir(self.folder.name), ["sing-box.exe"])
+
+    async def test_download_with_wrong_exe_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "sing-box.exe is not the expected file"):
+            await self.download(release_zip(b"something else"))
+        self.assertTrue(tun.SING_BOX.read_bytes().startswith(b"version https://git-lfs"))
+        self.assertEqual(os.listdir(self.folder.name), ["sing-box.exe"])
 
     async def test_local_all_programs_mode(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
@@ -130,8 +200,19 @@ class TunTest(unittest.IsolatedAsyncioTestCase):
                                main_ip="127.0.0.1", main_port=port, local_port=0)
             local.routes.port = 0
             local.settings.start = lambda: self.fail("All programs mode must not switch the Windows proxy")
+            fetched = []
+            exe = tun.SING_BOX.read_bytes()
+            tun.SING_BOX.unlink()
+
+            def fetch(proxy_url, progress, cancel):
+                fetched.append(proxy_url)
+                tun.SING_BOX.write_bytes(exe)
+
             try:
-                status = await local.start("end", host.code, "all")
+                with unittest.mock.patch.object(tun, "fetch_sing_box", fetch):
+                    status = await local.start("end", host.code, "all")
+                # The download goes through Local's own HTTP proxy, so it leaves from the Host.
+                self.assertEqual(fetched, [f"http://127.0.0.1:{local.routes.port}"])
                 self.assertEqual((status["running"], status["mode"]), (True, "all"))
                 socks_port = local.listener.sockets[0].getsockname()[1]
                 self.assertEqual(helper.config["outbounds"][0]["server_port"], socks_port)

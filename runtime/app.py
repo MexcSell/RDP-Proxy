@@ -185,8 +185,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("Invalid request.")
             future = asyncio.run_coroutine_threadsafe(s.action(self.path, data), s.loop)
             try:
-                # Start may wait for the administrator prompt of All programs mode.
-                result = future.result(timeout=150 if self.path == "/api/start" else 35)
+                # Start may download sing-box (about 32 MB through the Host) and then wait
+                # for the administrator prompt of All programs mode.
+                result = future.result(timeout=600 if self.path == "/api/start" else 35)
             except concurrent.futures.TimeoutError:
                 future.cancel()
                 raise ValueError("The operation timed out. Check the connection to the Host.")

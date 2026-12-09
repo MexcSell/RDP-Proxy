@@ -8,6 +8,7 @@ if (location.hash) {
   sessionStorage.setItem("panelKey", key);
   history.replaceState(null, "", location.pathname);
 }
+let sample = null, rates = null, polled = 0, progressShown = false;
 let current = null, busy = false, closed = false, lastError = "", checking = null, editing = false, starting = false, stopping = false, prompted = false, pickRole = false;
 function message(value, error = false) {
   $("message").textContent = value;
@@ -20,6 +21,22 @@ async function api(name, data = {}, signal) {
   const obj = await res.json();
   if (!res.ok) throw new Error(obj.error || "The request failed.");
   return obj;
+}
+// Speed in bits per second, the unit speed tests use.
+function speed(bps) {
+  return bps < 1e6 ? (bps / 1e3).toFixed(0) + " Kbps" : (bps / 1e6).toFixed(bps < 1e8 ? 1 : 0) + " Mbps";
+}
+function size(bytes) {
+  return bytes < 1e9 ? (bytes / 1e6).toFixed(1) + " MB" : (bytes / 1e9).toFixed(2) + " GB";
+}
+function measure(state) {
+  // The program reports byte totals and when it read them; two readings give the speed.
+  if (!state.running || typeof state.down !== "number") { sample = rates = null; return; }
+  if (sample && state.clock > sample.clock && state.down >= sample.down && state.up >= sample.up) {
+    const seconds = state.clock - sample.clock;
+    rates = {down: (state.down - sample.down) * 8 / seconds, up: (state.up - sample.up) * 8 / seconds};
+  }
+  sample = {down: state.down, up: state.up, clock: state.clock};
 }
 function render() {
   if (!current || closed) return;
@@ -62,8 +79,11 @@ function render() {
   $("check").hidden = !running || isMain;
   $("check").disabled = busy || Boolean(checking);
   $("reveal").disabled = busy;
-  $("stats").hidden = !running;
-  $("stats").textContent = current.completed + " application connections opened this session";
+  $("speed").hidden = !running;
+  $("down").textContent = rates ? speed(rates.down) : "\u2013";
+  $("up").textContent = rates ? speed(rates.up) : "\u2013";
+  $("stats").textContent = (typeof current.down === "number" ? "Total \u2193 " + size(current.down) + " \u2191 " + size(current.up) + " \u00b7 " : "")
+    + current.completed + " connections";
   $("mainAddr").textContent = "All network interfaces, port " + (current.port || 8443);
   // In All programs mode every program is already routed, so no special terminal is needed.
   $("terminal").hidden = !running || isMain || allMode;
@@ -74,7 +94,9 @@ function render() {
 }
 async function refresh(first = false) {
   const state = await api("status");
+  polled = Date.now();
   current = state;
+  measure(state);
   if (state.running || first || pickRole) {
     pick("role", state.role || state.preferred);
     pickRole = false;
@@ -82,6 +104,9 @@ async function refresh(first = false) {
   if ((state.running || first) && state.mode) pick("mode", state.mode);
   render();
   promptForAddress();
+  // A missing sing-box.exe is downloaded during Start: show how far it got.
+  if (starting && state.progress) { message(state.progress); progressShown = true; }
+  else if (starting && progressShown) { message("Connecting to the Host\u2026 Approve the administrator prompt to route all programs."); progressShown = false; }
   if (state.last && lastError !== state.last) {message(state.last, true); lastError = state.last;}
 }
 async function act(fn) {
@@ -109,7 +134,7 @@ $("saveAddresses").onclick = () => act(async () => {
   message("Addresses saved. Start the proxy to use the new settings.");
 });
 $("start").onclick = () => act(async () => {
-  starting = true; render();
+  starting = true; progressShown = false; render();
   try {
   message(role() === "main" ? "Starting listener…" : mode() === "all"
     ? "Connecting to the Host… Approve the administrator prompt to route all programs." : "Connecting to the Host…");
@@ -156,9 +181,14 @@ $("terminal").onclick = () => act(async () => { await api("terminal"); message("
 $("quit").onclick = () => act(async () => {
   if (checking) checking.abort();
   await api("quit"); closed = true; $("status").classList.remove("on"); $("status").textContent = "Closed";
-  $("secret").value = ""; $("secretBox").hidden = true; $("pair").value = ""; $("stats").hidden = true;
+  $("secret").value = ""; $("secretBox").hidden = true; $("pair").value = ""; $("speed").hidden = true;
   document.querySelectorAll("button, input, textarea").forEach(i => i.disabled = true);
   message("Program closed. You can close this tab.");
 });
 refresh(true).catch(e => message(e.message,true));
-setInterval(() => {if ((!busy || starting) && !closed) refresh().catch(() => {message("Control panel disconnected. Reopen Paired App Proxy.",true);});}, 3000);
+// Every second while running (for the speed) or starting; every 3 seconds otherwise.
+setInterval(() => {
+  if (closed || (busy && !starting)) return;
+  if (!current?.running && !starting && Date.now() - polled < 2900) return;
+  refresh().catch(() => {message("Control panel disconnected. Reopen Paired App Proxy.",true);});
+}, 1000);

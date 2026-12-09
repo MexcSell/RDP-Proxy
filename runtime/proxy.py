@@ -138,6 +138,15 @@ UDP_BUFFER = 1 << 20    # bytes queued towards the tunnel before datagrams are d
 UDP_PEERS = 512         # remote endpoints a Host association accepts replies from
 
 
+class Meter:
+    """Bytes this PC received (down) and sent (up) through the tunnel. The panel turns
+    two readings into a speed."""
+    __slots__ = ("down", "up")
+
+    def __init__(self):
+        self.down = self.up = 0
+
+
 class LocalUdp(asyncio.DatagramProtocol):
     """Local's UDP relay port for one SOCKS5 UDP ASSOCIATE."""
     def __init__(self):
@@ -159,8 +168,8 @@ class LocalUdp(asyncio.DatagramProtocol):
 
 class HostUdp(asyncio.DatagramProtocol):
     """The Host's Internet-side UDP socket for one association."""
-    def __init__(self, writer, peers):
-        self.writer, self.peers = writer, peers
+    def __init__(self, writer, peers, meter):
+        self.writer, self.peers, self.meter = writer, peers, meter
 
     def datagram_received(self, data, addr):
         # Like a port-restricted NAT: only endpoints this association sent to may answer.
@@ -170,18 +179,23 @@ class HostUdp(asyncio.DatagramProtocol):
             return  # The tunnel is backed up: drop, as a congested network would.
         payload = b"\x01" + socket.inet_aton(addr[0]) + struct.pack("!H", addr[1]) + data
         self.writer.write(struct.pack("!H", len(payload)) + payload)
+        self.meter.up += len(payload)
 
 
-async def relay_udp_local(control, udp, tls_r, tls_w):
+async def relay_udp_local(control, udp, tls_r, tls_w, meter=None):
     """Carry one association until the SOCKS client closes its TCP connection."""
+    meter = meter or Meter()
+
     async def up():
         while True:
             payload = await udp.queue.get()
             await send(tls_w, struct.pack("!H", len(payload)) + payload)
+            meter.up += len(payload)
 
     async def down():
         while n := int.from_bytes(await tls_r.readexactly(2), "big"):
             payload = await tls_r.readexactly(n)
+            meter.down += n
             if udp.peer is not None:
                 udp.transport.sendto(b"\0\0\0" + payload, udp.peer)
 
@@ -200,11 +214,12 @@ async def relay_udp_local(control, udp, tls_r, tls_w):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def relay_udp_host(reader, writer, source):
+async def relay_udp_host(reader, writer, source, meter=None):
+    meter = meter or Meter()
     loop = asyncio.get_running_loop()
     peers = collections.OrderedDict()
     transport, _ = await loop.create_datagram_endpoint(
-        lambda: HostUdp(writer, peers), local_addr=(source, 0), family=socket.AF_INET)
+        lambda: HostUdp(writer, peers, meter), local_addr=(source, 0), family=socket.AF_INET)
     names = {}
     try:
         while True:
@@ -213,6 +228,7 @@ async def relay_udp_host(reader, writer, source):
                 if not n:
                     return
                 payload = await reader.readexactly(n)
+            meter.down += n
             try:
                 if payload[0] == 1:
                     ip, rest = socket.inet_ntop(socket.AF_INET, payload[1:5]), payload[5:]
@@ -248,13 +264,16 @@ async def relay_udp_host(reader, writer, source):
         transport.close()
 
 
-async def relay(plain_r, plain_w, tls_r, tls_w, confirm=None):
+async def relay(plain_r, plain_w, tls_r, tls_w, confirm=None, meter=None):
     # Explicit EOF records preserve TCP half-closes across TLS in each direction.
     # confirm, if given, reads the Host's answer before any data flows back.
+    meter = meter or Meter()
+
     async def to_tls():
         while True:
             data = await plain_r.read(CHUNK)
             await send(tls_w, struct.pack("!H", len(data)) + data)
+            meter.up += len(data)
             if not data:
                 return
 
@@ -270,6 +289,7 @@ async def relay(plain_r, plain_w, tls_r, tls_w, confirm=None):
                 return
             if n > CHUNK:
                 raise ValueError("Invalid data frame.")
+            meter.down += n
             await send(plain_w, await tls_r.readexactly(n))
 
     tasks = [asyncio.create_task(f()) for f in (to_tls, from_tls)]
@@ -296,6 +316,7 @@ class Proxy:
         self.fingerprint = b""
         self.token = b""
         self.count = 0
+        self.meter = Meter()
         self.last = ""
         self.pool = []                       # (expires, reader, writer), verified and unused
         self.pool_task = None
@@ -310,6 +331,8 @@ class Proxy:
         return {"role": self.role, "running": self.listener is not None,
                 "paired": (self.folder / "end.bin").exists(), "completed": self.count,
                 "active": len(self.connections), "last": self.last,
+                # Totals and the time they were read: the panel shows the speed between readings.
+                "down": self.meter.down, "up": self.meter.up, "clock": round(time.monotonic(), 3),
                 "main": f"{self.main_ip}:{self.main_port}" if self.main_ip else "", "port": self.main_port, "local": f"{LOCAL_IP}:{self.local_port}"}
 
     async def start(self, role, code=""):
@@ -561,7 +584,7 @@ class Proxy:
                 udp = op == b"U"
             if udp:
                 self.count += 1
-                return await relay_udp_host(reader, writer, source)
+                return await relay_udp_host(reader, writer, source, self.meter)
             async with asyncio.timeout(TIMEOUT):
                 try:
                     _, host, port = await read_target(reader)
@@ -571,7 +594,7 @@ class Proxy:
                     return
                 await send(writer, b"\x00")
             self.count += 1
-            await relay(dr, dest, reader, writer)
+            await relay(dr, dest, reader, writer, meter=self.meter)
         finally:
             if dest:
                 dest.close()
@@ -621,9 +644,9 @@ class Proxy:
                     return
             self.count += 1
             if udp:
-                await relay_udp_local(reader, udp, rr, remote)
+                await relay_udp_local(reader, udp, rr, remote, self.meter)
             else:
-                await relay(reader, writer, rr, remote, confirm=self.confirm)
+                await relay(reader, writer, rr, remote, confirm=self.confirm, meter=self.meter)
         finally:
             if udp:
                 udp.transport.close()

@@ -98,6 +98,8 @@ class SplitProxy(Proxy):
         status = super().status()
         if self.tun.failure:
             status["last"] = self.tun.failure
+        if self.tun.progress:
+            status["progress"] = self.tun.progress
         return {**status, "main_ip": self.main_ip, "direct_ips": self.routes.direct_ips,
                 "mode": self.mode if self.listener else self.preferences["mode"]}
 
@@ -125,8 +127,10 @@ class SplitProxy(Proxy):
                         # setting is left as it is.
                         await self.check_udp()
                         socks_port = self.listener.sockets[0].getsockname()[1]
+                        # A missing sing-box.exe is downloaded through the tunnel first.
                         await self.tun.start(build_config(self.main_ip, self.routes.direct_ips,
-                                                          socks_port, self.socks_auth))
+                                                          socks_port, self.socks_auth),
+                                             proxy_url=f"http://{HOST}:{self.routes.port}")
                     else:
                         self.settings.start()
                 except BaseException:

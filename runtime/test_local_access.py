@@ -179,6 +179,12 @@ class TunnelSpeedPathTest(unittest.IsolatedAsyncioTestCase):
                 w.close()
             await asyncio.sleep(0.3)
             self.assertGreaterEqual(len(self.local.pool), proxy.POOL_MIN)  # warm connections ready
+        # The panel's speed comes from these totals: Local sent and received 3 x 5 bytes,
+        # and the Host carried the same bytes the other way.
+        local, host = self.local.status(), self.host.status()
+        self.assertEqual((local["up"], local["down"]), (15, 15))
+        self.assertEqual((host["down"], host["up"]), (15, 15))
+        self.assertIsInstance(local["clock"], float)
         server.close()
 
     async def test_rejected_token_is_reported(self):
@@ -221,6 +227,9 @@ class TunnelSpeedPathTest(unittest.IsolatedAsyncioTestCase):
             echo.sendto(b"pong", host_side)
             got, _ = await asyncio.wait_for(loop.sock_recvfrom(client, 2048), 5)
             self.assertEqual(got, header + b"pong")
+            # Each datagram crossed the tunnel as address (7 bytes) + data, once each way.
+            self.assertEqual((self.local.meter.up, self.local.meter.down), (11, 11))
+            self.assertEqual((self.host.meter.down, self.host.meter.up), (11, 11))
             with self.assertRaises(TimeoutError):
                 await asyncio.wait_for(loop.sock_recvfrom(client, 2048), 0.5)
             cw.close()
