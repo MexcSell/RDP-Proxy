@@ -56,7 +56,9 @@ All programs
   Every program on Local goes through the Host, including UDP (games, voice
   calls, DNS). Windows shows an administrator prompt at every Start, because
   this mode creates a virtual network adapter (sing-box with Wintun).
-  Stop or Exit program removes the adapter again.
+  Stop or Exit program turns the mode off. The adapter is never deleted: it
+  stays as a hidden device and is used again at the next Start (not yet
+  verified on Windows).
   If runtime\sing-box\sing-box.exe is missing or wrong (for example in a
   copy downloaded from GitHub without Git LFS), the first Start downloads
   it (about 32 MB) through the Host and checks it before use.
@@ -84,13 +86,21 @@ All programs
          lookups, and all IPv6 traffic, over Local's own connection.
     The choice is remembered.
 
-  Other VPN programs (Astrill and others): All programs mode uses the
-  Wintun network driver. According to Wintun's source code, each time an
-  adapter starts or stops, Wintun deletes every Wintun adapter on the PC
-  that is disabled or shows an error, whichever program it belongs to. If
-  another VPN keeps a disabled Wintun adapter while it is disconnected,
-  that adapter may disappear. Until this is resolved, connect that VPN
-  first (so its adapter is enabled) or use Edge & Chrome.
+  Other VPN programs (Astrill and others): this program never deletes a
+  network adapter. All programs mode uses the Wintun driver inside
+  sing-box, and Wintun deletes other programs' Wintun adapters that are
+  disabled or hidden whenever an adapter is created or closed. So:
+  - Start checks first. If another program's Wintun adapter is disabled,
+    Start is refused and names it. Enable it (Device Manager > Network
+    adapters) or connect that VPN, then Start again, or use Edge & Chrome.
+  - Stop and Exit program never let Wintun close the adapter, so nothing
+    is swept away at the end.
+  - If an adapter disappears anyway, the panel names it after Start or
+    Stop.
+  - Not avoidable: creating the adapter at Start still removes other
+    programs' hidden Wintun adapters (ones Device Manager shows only under
+    View > Show hidden devices). If that VPN needs it, use Edge & Chrome.
+  None of this has been verified on Windows yet.
 
 Enter the literal IP in the app or URL for a Direct IP rule. A hostname that
 resolves to the same IP has its own routing decision. The tunnel supports
@@ -109,7 +119,8 @@ Stop restores Local's previous network settings. In Edge & Chrome mode, a
 previously configured company proxy or automatic script resumes. Start a new
 request after switching. If the program closed unexpectedly while running,
 reopen Open-Proxy.cmd: it restores the Windows proxy setting, and an All
-programs adapter is removed as soon as the program is gone.
+programs mode ends as soon as the program is gone (its adapter stays,
+hidden, for the next Start).
 
 With Start on, open https://api.ipify.org in Edge or Chrome. It should show
 the Host's public exit IP. The Check exit IP button checks the tunnel

@@ -276,7 +276,8 @@ afterwards.
   receives its configuration only from the program that started it (a
   one-time value on its command line) and puts sing-box in a Windows job
   object, so sing-box ends if the helper ends. If the program exits or
-  crashes, the helper stops sing-box, which removes the adapter.
+  crashes, the helper ends sing-box. The adapter is never deleted (see
+  *Other programs' network adapters* below).
   The program folder is writable by the user, so a program already running
   as that user could change these files; administrator approval is asked at
   every Start.
@@ -315,7 +316,8 @@ runtime\
   peer.py                     Same-user check for loopback connections
   windows_routes.py           Saves, applies and restores WinINet per-connection proxy settings
   tun.py                      All programs mode: sing-box configuration, elevation, helper lifecycle
-  tun_helper.py               Elevated helper that runs sing-box
+  tun_helper.py               Elevated helper that runs sing-box and ends it without deleting adapters
+  adapters.py                 Lists Windows network adapters; guards other programs' Wintun adapters
   sing-box\                   sing-box 1.14.8 (GPL-3.0-or-later, Git LFS), LICENSE and NOTICE.txt
   panel.html / .css / .js     Control panel UI
   test_*.py, test_panel.js    Tests
@@ -402,7 +404,10 @@ python -m unittest test_address_settings test_panel_cancel test_local_access tes
   fake helper (no UAC prompt, no sing-box), including Local's full start in
   All programs mode against a real Host. It also downloads a stand-in release
   archive through a stand-in proxy and checks that a wrong archive or a wrong
-  `sing-box.exe` is refused without leaving files behind.
+  `sing-box.exe` is refused without leaving files behind. It also checks the
+  adapter guard with stand-in device lists: this program's own adapter ID
+  (as sing-tun derives it), which adapters block Start, which disappeared
+  adapters are named, and that a failed device listing lets Start go on.
 * `test_panel.js` checks the panel's buttons in each state, the speed shown
   from two readings, and the download progress message.
 
@@ -415,7 +420,8 @@ python.exe -m unittest test_address_settings test_panel_cancel test_local_access
 ```
 
 Not covered by automated tests: the WinINet switching, DPAPI encryption, the
-Windows same-user lookup, the UAC prompt, `tun_helper.py`, sing-box itself,
+Windows same-user lookup, the UAC prompt, `tun_helper.py`, the Windows device
+listing in `adapters.py`, sing-box itself,
 the sing-box download from GitHub through a real Host, and the launcher.
 
 ## Known limitations
@@ -437,13 +443,27 @@ the sing-box download from GitHub through a real Host, and the launcher.
 * Relayed TCP connections have no idle timeout. UDP associations close after
   5 minutes without datagrams.
 * The tunnel port (8443) can only be changed in code.
-* **Other VPNs' Wintun adapters.** According to Wintun's source code, every
-  time a Wintun adapter is created, opened or closed, Wintun deletes all
-  Wintun adapters on the PC that are disabled or report a problem, whatever
-  program they belong to. All programs mode creates and closes one at every
-  Start and Stop. A VPN that keeps a disabled Wintun adapter while
-  disconnected (possibly Astrill) may lose it. sing-box embeds Wintun, so
-  this program can't switch the cleanup off. Not verified on Windows.
+* **Other programs' network adapters.** This program deletes no network
+  adapter. sing-box embeds Wintun 0.14.1 (`wintun.dll`), and Wintun's source
+  shows that every time it creates, opens or closes an adapter, it deletes
+  every Wintun adapter on the PC that is hidden (not present) or present
+  with a problem such as *disabled*, whichever program it belongs to.
+  Wintun's licence forbids changing the library, so the program works
+  around it:
+  * **Start** first lists the network adapters (`adapters.py`). If another
+    program's Wintun adapter is present but disabled or failed, Start is
+    refused with its name: enable it or connect its VPN, or use Edge &
+    Chrome. Hidden leftovers can't be protected and don't block Start.
+  * **Stop and Exit** end sing-box instead of asking it to stop, so Wintun's
+    close (which deletes this program's adapter and sweeps the others) never
+    runs. Windows removes the adapter's routes; the adapter stays as a hidden
+    device that the next Start reuses.
+  * Adapters that disappear anyway (any type, not only Wintun) are named in
+    the panel after Start or Stop.
+
+  Still open: Start itself creates the adapter, which triggers one sweep;
+  hidden Wintun adapters of other programs are lost then. None of this has
+  been run on Windows.
 * **HTTP proxies** carry TCP only, and some allow `CONNECT` only to port 443,
   which breaks plain `http://` sites and other ports through them.
 * **Proxy server mode with All programs** refuses a proxy program running on

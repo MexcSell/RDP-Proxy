@@ -243,6 +243,7 @@ class SplitProxy(Proxy):
                                                           socks_port, self.socks_auth, strict=strict,
                                                           dns_over_https=role == "proxy"),
                                              proxy_url=f"http://{HOST}:{self.routes.port}")
+                        self.note = " ".join(filter(None, (self.note, self.tun.notice)))
                     else:
                         self.settings.start()
                 except BaseException:
@@ -277,6 +278,9 @@ class SplitProxy(Proxy):
                 await self.tun.stop()
                 await self.routes.switch(False)
                 self.restore_direct()
+            if self.tun.stop_notice:
+                # An adapter disappeared while All programs mode ran: say so after Stop.
+                self.last, self.tun.stop_notice = self.tun.stop_notice, ""
             status = await super().stop()
             self.upstream = None   # only now: no connection is using it any more
             return status

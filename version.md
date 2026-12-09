@@ -38,14 +38,26 @@ fails or brings the 82 MB file back into the history.
 * The panel accepts requests of up to 4096 bytes (was 2048), for the proxy
   settings.
 
-### Known issue
+### Protecting other programs' network adapters
 
-* Astrill's virtual network adapter was reported to disappear. Wintun's
-  source code removes every disabled or failed Wintun adapter on the PC
-  whenever an adapter is created, opened or closed, which All programs mode
-  does at each Start and Stop. If Astrill keeps a disabled Wintun adapter
-  while disconnected, that would explain it. Not confirmed yet: it needs the
-  adapter's driver provider from Device Manager.
+Astrill's virtual network adapter was reported to disappear. This program has
+no code that deletes adapters; the Wintun library inside sing-box (0.14.1)
+deletes every Wintun adapter on the PC that is hidden or disabled, whichever
+program owns it, whenever it creates, opens or closes an adapter. Its licence
+forbids changing it, so All programs mode now avoids triggering it:
+
+* **Start** lists the network adapters first and is refused, naming the
+  adapter, while another program's Wintun adapter is disabled or failed.
+* **Stop** and **Exit program** end sing-box instead of asking it to close
+  its adapter, so Wintun's close never runs: nothing is deleted at the end,
+  and this program's own adapter stays as a hidden device that the next
+  Start reuses.
+* Any network adapter that disappears during Start or while the mode runs is
+  named in the panel. If Windows can't list the adapters, or the check
+  fails in any way, Start goes ahead unchecked and says so.
+
+Still open: creating the adapter at Start runs one sweep, which removes other
+programs' *hidden* Wintun adapters (they can't be protected).
 
 ### Added
 
@@ -99,12 +111,14 @@ fails or brings the 82 MB file back into the history.
 
 Tested on Linux with Python 3.12, not with the bundled Windows runtime:
 
-* 44 Python tests and the control panel test pass. They include a real Host
+* 50 Python tests and the control panel test pass. They include a real Host
   and Local on loopback (TCP, UDP, warm pool, optimistic connect, an older
   Host without UDP, byte counts in both directions), All programs mode with a
   fake elevated helper (including stopping when sing-box exits on its own),
   the sing-box download with a stand-in archive and proxy (good file,
-  wrong archive, wrong `sing-box.exe`), and proxy server mode against fake
+  wrong archive, wrong `sing-box.exe`), the adapter guard with stand-in
+  device lists (only fakes: the Windows device listing itself is
+  untested), and proxy server mode against fake
   SOCKS5 and HTTP proxies (TCP, UDP, logins, settings, All programs mode).
   The proxy server tests also pass with no network access.
 * In Chromium, the proxy server flow was clicked through (save, Start,
@@ -124,7 +138,9 @@ pinned hashes match); its route through Local's HTTP proxy and the Host was
 tested with a stand-in proxy.
 
 Not run: a real SOCKS5 or HTTP proxy server, and anything on Windows, in
-particular the UAC prompt, `tun_helper.py`, sing-box with the generated
+particular the UAC prompt, `tun_helper.py` (including ending sing-box
+without Wintun's close, and whether the next Start reuses the hidden
+adapter), the device listing in `adapters.py`, sing-box with the generated
 configuration (including Strict routing off and DNS over HTTPS), the virtual
 adapter's routes and DNS, and whether IPv6 and DNS really stay off Local's
 own connection.

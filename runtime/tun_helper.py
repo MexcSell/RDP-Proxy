@@ -6,12 +6,15 @@ It connects back to the program on 127.0.0.1:<port>, proves it was started by it
 <nonce>, receives the sing-box configuration, and runs sing-box until the program says
 "stop" or the connection closes (the program exited or crashed). It reads no files of
 the user's profile: the elevated account may differ from the user's.
+
+Nothing here deletes a network adapter, and sing-box is never allowed to close its own:
+Wintun's close removes the adapter and sweeps away other programs' hidden or disabled
+Wintun adapters (see adapters.py). sing-box is ended instead; Windows then takes the
+adapter's routes away and keeps the adapter as a hidden device, which the next start reuses.
 """
 import collections
 import ctypes as ct
 import json
-import os
-import signal
 import socket
 import subprocess
 import sys
@@ -20,10 +23,11 @@ import time
 from ctypes import wintypes as wt
 from pathlib import Path
 
+from adapters import refusal, report, risky, snapshot
 from tun import SING_BOX, SING_BOX_SHA256, file_sha256
 
 STARTUP_GRACE = 4.0   # seconds sing-box must stay up before Start reports success
-STOP_GRACE = 10.0     # seconds to clean up after Ctrl+Break before it is killed
+SETTLE = 1.0          # seconds for Windows to update its device list after sing-box ends
 
 
 def kill_on_close_job(process):
@@ -60,7 +64,7 @@ def kill_on_close_job(process):
 
 
 def ensure_hidden_console():
-    """sing-box shares this console so that Ctrl+Break can stop it cleanly."""
+    """sing-box, a console program, shares this hidden console instead of opening a window."""
     kernel, user = ct.WinDLL("kernel32"), ct.WinDLL("user32")
     kernel.GetConsoleWindow.restype = wt.HWND
     if not kernel.GetConsoleWindow():
@@ -68,6 +72,13 @@ def ensure_hidden_console():
     window = kernel.GetConsoleWindow()
     if window:
         user.ShowWindow(window, 0)  # SW_HIDE
+
+
+def flush_dns_cache():
+    try:
+        ct.WinDLL("dnsapi").DnsFlushResolverCache()
+    except (OSError, AttributeError):
+        pass
 
 
 def main():
@@ -84,6 +95,14 @@ def main():
     request = json.loads(stream.readline() or b"{}")
     config = request.get("config")
     if not isinstance(config, dict):
+        return
+    # Wintun removes other programs' disabled Wintun adapters when sing-box creates its
+    # own, so sing-box is not started while one exists. If Windows can't list the
+    # adapters, All programs mode starts as before, unchecked.
+    before = snapshot()
+    blocking = risky(before)
+    if blocking:
+        tell({"error": refusal(blocking)})
         return
     try:
         if file_sha256(SING_BOX) != SING_BOX_SHA256:
@@ -112,7 +131,10 @@ def main():
         time.sleep(0.2)
         tell({"error": "sing-box stopped while starting.", "log": list(log)})
         return
-    tell({"ok": True})
+    started = snapshot()
+    notice = (report(before, started, "since All programs mode started") if before is not None
+              else "Windows could not list its network adapters, so this start was not checked for removed adapters.")
+    tell({"ok": True, "notice": notice})
 
     # Run until the program asks to stop, the connection closes, or sing-box exits.
     conn.settimeout(0.5)
@@ -130,21 +152,25 @@ def main():
         except OSError:
             reason = "stop"
     if reason == "exited":
-        time.sleep(0.2)
+        time.sleep(SETTLE)
         try:
-            tell({"error": f"sing-box exited (code {process.returncode}).", "log": list(log)})
+            tell({"error": f"sing-box exited (code {process.returncode}).", "log": list(log),
+                  "notice": report(started, snapshot(), "while All programs mode ran")})
         except OSError:
             pass
         return
-    # Ctrl+Break lets sing-box remove its routes and adapter; kill it only if it hangs.
+    # Ended, not asked to stop: asked, sing-box would close the adapter through Wintun,
+    # which deletes it and sweeps other programs' adapters.
     try:
-        os.kill(process.pid, signal.CTRL_BREAK_EVENT)
-        process.wait(STOP_GRACE)
-    except (OSError, subprocess.TimeoutExpired):
         process.kill()
-        process.wait(5)
+        process.wait(10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    flush_dns_cache()  # sing-box would have done this on a normal close
+    time.sleep(SETTLE)
     try:
-        tell({"stopped": True})
+        tell({"stopped": True,
+              "notice": report(started, snapshot(), "while All programs mode ran")})
     except OSError:
         pass
     del job

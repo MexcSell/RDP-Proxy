@@ -9,8 +9,9 @@ sing-box runs under tun_helper.py in a separate, elevated process:
                                                                `-- sing-box.exe (job object)
 
 The configuration, which contains the SOCKS5 password, travels only over that socket.
-When this program exits or crashes, the socket closes and the helper stops sing-box,
-which removes the adapter and its routes.
+When this program exits or crashes, the socket closes and the helper ends sing-box.
+Windows then takes the adapter's routes away; the adapter itself is never deleted and
+stays as a hidden device that the next start reuses (see adapters.py for why).
 """
 import asyncio
 import contextlib
@@ -209,6 +210,8 @@ class TunMode:
         self.watch = None
         self.failure = ""
         self.progress = ""                         # shown in the panel while downloading
+        self.notice = ""                           # adapters that disappeared during start
+        self.stop_notice = ""                      # ...or while it ran, reported at stop
 
     @property
     def running(self):
@@ -264,7 +267,7 @@ class TunMode:
 
         server = await asyncio.start_server(accept, "127.0.0.1", 0, family=socket.AF_INET)
         port = server.sockets[0].getsockname()[1]
-        python = Path(sys.executable).with_name("python.exe")  # console build: needed for Ctrl+Break
+        python = Path(sys.executable).with_name("python.exe")  # console build: sing-box shares its console
         helper = HERE / "tun_helper.py"
         writer = None
         try:
@@ -280,6 +283,7 @@ class TunMode:
                 answer = json.loads(await reader.readline() or b"{}")
             if not answer.get("ok"):
                 raise ValueError(describe(answer, "All programs mode could not start."))
+            self.notice, self.stop_notice = str(answer.get("notice") or "")[:600], ""
         except BaseException as exc:
             if writer is not None:
                 writer.close()  # The helper stops sing-box when the connection closes.
@@ -298,8 +302,11 @@ class TunMode:
         try:
             line = await self.reader.readline()
             answer = json.loads(line) if line else {}
+            self.stop_notice = str(answer.get("notice") or "")[:600]
             if not answer.get("stopped"):
                 self.failure = describe(answer, "All programs mode stopped unexpectedly.")
+                if self.stop_notice:
+                    self.failure = (self.failure + " " + self.stop_notice)[:1300]
         except (ValueError, OSError):
             self.failure = "All programs mode stopped unexpectedly."
         finally:
@@ -316,7 +323,7 @@ class TunMode:
         with contextlib.suppress(OSError, RuntimeError):
             writer.write(b'{"stop": true}\n')
             await writer.drain()
-        # The helper answers "stopped" once sing-box has removed the adapter and routes.
+        # The helper answers "stopped" once sing-box has ended and Windows has taken its routes away.
         with contextlib.suppress(TimeoutError, asyncio.CancelledError):
             await asyncio.wait_for(asyncio.shield(watch), 15)
         self.failure = ""

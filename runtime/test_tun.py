@@ -13,9 +13,21 @@ import unittest.mock
 import zipfile
 from pathlib import Path
 
+import adapters
 import tun
 from proxy import Proxy
 from split_app import SplitProxy
+
+
+OWN = {"id": adapters.own_instance_id(), "name": "sing-tun Tunnel", "present": False, "problem": 0}
+ASTRILL = {"id": "SWD\\Wintun\\{0F0E0D0C-0B0A-0908-0706-050403020100}", "name": "Astrill Tunnel",
+           "present": True, "problem": 0}
+ASTRILL_DISABLED = {**ASTRILL, "problem": adapters.CM_PROB_DISABLED}
+HIDDEN = {"id": "SWD\\Wintun\\{11111111-2222-3333-4444-555555555555}", "name": "Old VPN Tunnel",
+          "present": False, "problem": 0}
+WIFI = {"id": "PCI\\VEN_8086&DEV_2723\\4&1", "name": "Intel(R) Wi-Fi 6 AX200", "present": True, "problem": 0}
+TAP_DISABLED = {"id": "ROOT\\NET\\0001", "name": "TAP-Windows Adapter V9", "present": True,
+                "problem": adapters.CM_PROB_DISABLED}
 
 
 class FakeHelper:
@@ -41,15 +53,20 @@ class FakeHelper:
 
         tell({"hello": nonce})
         self.config = json.loads(stream.readline())["config"]
+        if self.behaviour == "refuses":
+            tell({"error": adapters.refusal([ASTRILL_DISABLED])})
+            return
         if self.behaviour == "fails":
             tell({"error": "sing-box stopped while starting.", "log": ["FATAL start service: open tun: access denied"]})
             return
-        tell({"ok": True})
+        tell({"ok": True, "notice": adapters.removal_notice([HIDDEN], "since All programs mode started")
+              if self.behaviour == "sweeps" else ""})
         if self.behaviour == "exits":
             tell({"error": "sing-box exited (code 1).", "log": ["ERROR network unreachable"]})
             return
         if stream.readline():
-            tell({"stopped": True})
+            tell({"stopped": True, "notice": adapters.removal_notice([ASTRILL], "while All programs mode ran")
+                  if self.behaviour == "sweeps" else ""})
         self.stopped.set()
 
 
@@ -147,6 +164,64 @@ class TunTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mode.running)
         self.assertIn("network unreachable", mode.failure)
 
+    def test_own_adapter_id_matches_sing_tun(self):
+        # sing-tun: GUID = MD5("wintun" + name) read as a Windows GUID (little-endian fields).
+        digest = hashlib.md5(b"wintunPairedAppProxy").digest()
+        expected = "{%08X-%04X-%04X-%s-%s}" % (int.from_bytes(digest[0:4], "little"),
+                                                int.from_bytes(digest[4:6], "little"),
+                                                int.from_bytes(digest[6:8], "little"),
+                                                digest[8:10].hex().upper(), digest[10:16].hex().upper())
+        self.assertEqual(adapters.own_instance_id(), "SWD\\WINTUN\\" + expected)
+        self.assertEqual(adapters.ADAPTER, tun.ADAPTER)
+        self.assertTrue(adapters.is_own({**OWN, "id": OWN["id"].lower()}))
+
+    def test_disabled_wintun_adapter_of_another_program_blocks_start(self):
+        # Only other programs' Wintun adapters that are present with a problem: the sweep's
+        # own condition. Hidden ones are only reported; other drivers are never touched.
+        self.assertEqual(adapters.at_risk([OWN, ASTRILL, HIDDEN, WIFI, TAP_DISABLED]), [])
+        self.assertEqual(adapters.at_risk([{**OWN, "present": True, "problem": 22}, ASTRILL_DISABLED]),
+                         [ASTRILL_DISABLED])
+        self.assertEqual(adapters.at_risk([{**ASTRILL, "problem": -1}]), [{**ASTRILL, "problem": -1}])
+        text = adapters.refusal([ASTRILL_DISABLED])
+        self.assertIn('"Astrill Tunnel"', text)
+        self.assertIn("is disabled", text)
+        self.assertIn("Edge & Chrome", text)
+        self.assertIn("disabled or not working", adapters.refusal([{**ASTRILL, "problem": 10}]))
+
+    def test_vanished_adapters_are_named(self):
+        before = [OWN, ASTRILL, HIDDEN, WIFI]
+        after = [{**OWN, "present": True}, ASTRILL, WIFI]
+        self.assertEqual(adapters.vanished(before, after), [HIDDEN])
+        self.assertEqual(adapters.vanished(before, [ASTRILL, HIDDEN, WIFI]), [])   # own adapter: not reported
+        self.assertEqual(adapters.vanished(None, after), [])                     # unchecked: nothing claimed
+        self.assertEqual(adapters.vanished(before, None), [])
+        self.assertEqual(adapters.removal_notice([], "x"), "")
+        text = adapters.removal_notice([HIDDEN], "since All programs mode started")
+        self.assertIn('"Old VPN Tunnel"', text)
+        self.assertIn("Wintun", text)
+        self.assertNotIn("Wintun driver", adapters.removal_notice([WIFI], "x"))
+        self.assertIn("and others", adapters.removal_notice([HIDDEN, WIFI, ASTRILL, OWN], "x"))
+
+    def test_snapshot_fails_open(self):
+        def broken():
+            raise OSError("SetupDiGetClassDevsW failed")
+        self.assertIsNone(adapters.snapshot(broken))
+
+        def bad_argument():
+            raise TypeError("wrong type")              # e.g. ctypes.ArgumentError on Windows
+        self.assertIsNone(adapters.snapshot(bad_argument))
+        self.assertEqual(adapters.risky(None), [])
+        self.assertEqual(adapters.risky([{"id": None}]), [])  # a malformed entry doesn't block Start
+        self.assertEqual(adapters.report([{"id": None}], [], "x"), "")
+        self.assertEqual(adapters.risky([ASTRILL_DISABLED]), [ASTRILL_DISABLED])
+        self.assertEqual(adapters.snapshot(lambda: [WIFI]), [WIFI])
+
+    async def test_refused_start_names_the_adapter(self):
+        mode = tun.TunMode(launcher=FakeHelper("refuses"))
+        with self.assertRaisesRegex(ValueError, "Astrill Tunnel"):
+            await mode.start({})
+        self.assertFalse(mode.running)
+
     async def test_wrong_sing_box_file_is_refused(self):
         tun.SING_BOX.write_bytes(b"tampered")
         helper = FakeHelper()
@@ -220,6 +295,26 @@ class TunTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(local.preferences["mode"], "all")
                 await local.stop()
                 self.assertTrue(helper.stopped.wait(5))
+            finally:
+                await local.shutdown()
+                await host.stop()
+
+    async def test_local_reports_removed_adapters(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            host = Proxy(Path(a), main_port=0)
+            await host.start("main")
+            port = host.listener.sockets[0].getsockname()[1]
+            helper = FakeHelper("sweeps")
+            local = SplitProxy(Path(b), native=object(), tun=tun.TunMode(launcher=helper),
+                               main_ip="127.0.0.1", main_port=port, local_port=0)
+            local.routes.port = 0
+            try:
+                status = await local.start("end", host.code, "all")
+                self.assertIn('"Old VPN Tunnel"', status["note"])
+                status = await local.stop()
+                self.assertTrue(helper.stopped.wait(5))
+                self.assertIn('"Astrill Tunnel"', status["last"])
+                self.assertIn("while All programs mode ran", status["last"])
             finally:
                 await local.shutdown()
                 await host.stop()
