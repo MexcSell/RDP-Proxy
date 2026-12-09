@@ -6,6 +6,10 @@ linked by a TLS 1.3 tunnel that a one-line pairing code authenticates. The
 browser control panel is titled **Start / Stop Proxy**, and
 `Open-Proxy.cmd` launches the program.
 
+Instead of a Host, Local can also use a SOCKS5 or HTTP proxy server, such as
+one from a proxy provider (**Proxy server** in the panel). See
+[Proxy server mode](#proxy-server-mode).
+
 Python is bundled, so nothing needs to be installed. The same folder runs on
 both computers, and both must run the same version.
 
@@ -54,11 +58,13 @@ HTTP proxy + PAC  :18768         │
     a virtual network adapter that takes all TCP and UDP traffic into the
     SOCKS5 server. **Stop** removes it. The Windows proxy setting is not
     touched.
+* **Strict routing** (All programs only, on by default): sing-box's
+  `strict_route`. On, Windows blocks DNS outside the adapter and IPv6 is
+  unreachable, so nothing leaks past the Host. Off, VirtualBox-based
+  programs such as MuMu Player can resolve names again, but DNS and IPv6 may
+  use Local's own connection. The choice is remembered.
 * **Speed**: while running, the panel shows ↓ download and ↑ upload speed
-  (in Kbps or Mbps, updated every second) and the totals since launch. They
-  count the data this PC receives and sends through the tunnel, so a Direct
-  IP and other traffic that stays on Local's own connection are not included.
-  On the Host, ↑ is what it sends to Local.
+  through the tunnel (see [Speed](#speed)).
 * While Local is stopped, the HTTP helper keeps running and sends traffic
   directly. Clients that still point at it, such as an Android emulator,
   keep working, but they use Local's own Internet connection.
@@ -77,9 +83,38 @@ HTTP proxy + PAC  :18768         │
 | ping | Local's own connection | Local's own connection |
 | IPv6 | Local's own connection | Blocked, programs use IPv4\* |
 
-\* As designed in the sing-box configuration (`dns_mode` hijack with
-`strict_route`, and an adapter without an IPv6 address). Not yet verified on
-Windows: check with a DNS and IPv6 leak test on the first run.
+\* With **Strict routing** on, as designed in the sing-box configuration
+(`dns_mode` hijack with `strict_route`, and an adapter without an IPv6
+address). Not yet verified on Windows: check with a DNS and IPv6 leak test on
+the first run. With it off, Windows may send some lookups, and all IPv6
+traffic, over Local's own connection.
+
+### Proxy server mode
+
+Choosing **Proxy server** makes Local send its traffic to a SOCKS5 or HTTP
+proxy instead of the Host. Everything else works as on Local: both Routes,
+Direct IPs (a separate list), **Check exit IP**, the speed display and the
+routed terminal. Local's SOCKS5 server stays the single entry point: each
+connection it accepts is forwarded to the proxy server.
+
+| | SOCKS5 proxy | HTTP proxy |
+|---|---|---|
+| TCP | SOCKS5 CONNECT, hostnames resolved by the proxy | `CONNECT host:port`, also for plain `http://` |
+| Login | RFC 1929 username and password, or none | `Proxy-Authorization: Basic`, or none |
+| UDP | SOCKS5 UDP ASSOCIATE, if the proxy supports it | Not possible: the panel says so after Start |
+| DNS in All programs | DNS over HTTPS to 1.1.1.1, through the proxy | Same (port 443, which HTTP proxies usually allow) |
+
+**Start** resolves the proxy's name once, then opens one test connection
+(to 1.1.1.1:443) to check that the proxy answers and accepts the login. Only
+a failure of the proxy itself stops Start; a proxy that refuses that test
+destination still starts. After Start, a refusal of the proxy itself
+(unreachable, login rejected) is shown in the panel, while a refused
+destination only fails that connection.
+
+In All programs mode, the proxy's addresses are kept off the virtual
+adapter. A proxy on this PC (loopback or one of its own addresses) is
+refused there, because its own traffic would loop back into it, and so is
+a SOCKS5 UDP relay at an address other than the proxy's.
 
 ## Speed
 
@@ -112,6 +147,24 @@ Host's **upload** speed and the distance between the two PCs cap the
 throughput. Commercial VPNs run on data-centre servers with far more upload
 capacity.
 
+### Speed in the control panel
+
+While the proxy runs, the panel shows a line such as
+`↓ 23.2 Mbps  ↑ 1.1 Mbps  Total ↓ 5.8 MB ↑ 0.3 MB · 42 connections`:
+
+* **↓ and ↑** are the speeds over the last second, in Kbps or Mbps (bits per
+  second, the unit speed tests use). The panel updates them every second.
+* **Total** counts the data since the program was launched.
+* Only traffic through the tunnel is counted. A Direct IP, and in Edge &
+  Chrome mode every program that ignores the Windows proxy setting, uses
+  Local's own connection and does not appear.
+* Each PC counts from its own side: on Local, ↓ is what it receives from the
+  Host; on the Host, ↑ is what it sends to Local. While Local downloads, the
+  Host's ↑ should show about the same speed as Local's ↓.
+
+If Local's ↓ stays close to the Host's upload speed from an online speed test
+on the Host, the tunnel is not the bottleneck.
+
 ## Requirements
 
 * Windows 10 or 11, x64, on both computers. **All programs** needs
@@ -120,6 +173,9 @@ capacity.
   on the Host, preferably only from Local's public IPv4 address, and forward
   it if a router is in front of the Host.
 * Both computers need to stay awake while the connection is in use.
+* If `runtime\sing-box\sing-box.exe` is missing (see
+  [sing-box.exe and Git LFS](#sing-boxexe-and-git-lfs)), the Host must be able to reach
+  `github.com` on the first All programs Start.
 
 ## Quick start
 
@@ -130,11 +186,17 @@ capacity.
    opens the address editor. Enter the **Host IP**, plus any **Direct IP**
    addresses, then click **Save addresses**.
 3. Choose the **Route**, paste the code and click **Start proxy**. Local saves
-   the code, so later starts can leave the field blank.
+   the code, so later starts can leave the field blank. For **All programs**,
+   leave **Strict routing** on unless a program such as MuMu Player has no
+   network.
 4. Leave the Host running. From then on, use **Start proxy** and
    **Stop proxy** on Local.
 5. To check the connection, click **Check exit IP** on Local, or open
    `https://api.ipify.org` in a new Edge or Chrome tab.
+
+To use a proxy server instead of a Host, choose **Proxy server**, enter its
+type, address, port, user name and password under **Edit proxy**, click
+**Save proxy**, choose the **Route** and click **Start proxy**.
 
 Closing the browser tab leaves the program running. Opening `Open-Proxy.cmd`
 again brings back the control panel. **Exit program** stops the proxy and
@@ -156,6 +218,8 @@ No IP addresses are built into the program. The Host needs none. On Local,
 | Host IP | None, required on Local | Control panel → **Edit addresses** |
 | Direct IP | None, optional | Control panel → **Edit addresses** (one per line) |
 | Route | Edge & Chrome | Control panel, remembered per PC |
+| Strict routing (All programs) | On | Control panel, remembered per PC |
+| Proxy server: type, address, port, user name, password, Direct IP | None | Control panel → **Proxy server** → **Edit proxy** |
 | Tunnel port | `8443` | `MAIN_PORT` in `runtime/proxy.py` |
 | Local SOCKS5 port | `127.0.0.1:1080` | `LOCAL_PORT` in `runtime/proxy.py` |
 | Local HTTP proxy / PAC port | `127.0.0.1:18768` | `PORT` in `runtime/routing.py` |
@@ -169,15 +233,20 @@ Each PC keeps its state in `%LOCALAPPDATA%\PairedAppProxy\settings\`:
 | `main.bin` | The Host's TLS certificate, private key and access token, encrypted with Windows DPAPI for the current user |
 | `end.bin` | The saved pairing code on Local, also DPAPI-encrypted |
 | `addresses.bin` | The Host IP and Direct IPs you entered, DPAPI-encrypted. An older plain `addresses.json` is converted and deleted at startup. |
-| `preferences.json` | The last role and Route (not secret, plain JSON) |
+| `proxy-server.bin` | The proxy server's type, address, port, user name, password and Direct IPs, DPAPI-encrypted. The password is never sent back to the panel. |
+| `preferences.json` | The last role, Route and Strict routing choice (not secret, plain JSON) |
 | `split-routes-backup.json` | The Windows proxy settings from before Start. It is used to restore them after Stop or a crash. |
 | `web-routes.lock` | Single-instance lock |
 | `web-routes.url.bin` | The control panel URL and its secret, DPAPI-encrypted, while the program runs. An older plain `web-routes.url.txt` is deleted at startup. |
 
 Deleting `main.bin` gives the Host a new identity, and Local then needs a new
-pairing code. **All programs** mode writes no files: its configuration goes to
-the elevated helper over a loopback socket, and sing-box's log stays in the
-helper's memory.
+pairing code. **All programs** mode writes no settings files: its
+configuration goes to the elevated helper over a loopback socket, and
+sing-box's log stays in the helper's memory. The only file it may write is
+`runtime\sing-box\sing-box.exe` itself, when that file has to be downloaded.
+The download uses two temporary files in the same folder,
+`sing-box-download.zip.part` and `sing-box.exe.part`, which are deleted
+afterwards.
 
 ## Security model
 
@@ -211,6 +280,12 @@ helper's memory.
   The program folder is writable by the user, so a program already running
   as that user could change these files; administrator approval is asked at
   every Start.
+* **Proxy server mode.** The connection to the proxy server is plain SOCKS5
+  or HTTP, as those protocols are: this program does not encrypt it. HTTPS
+  sites stay encrypted end to end, but the proxy and anyone on the path to it
+  can see the destinations, and an HTTP proxy's Basic login can be read. The
+  saved password is DPAPI-encrypted, and the panel only learns whether one is
+  saved.
 * **Control panel.** The panel listens on `127.0.0.1` at a random port.
   Requests must carry a per-launch secret, the correct `Host` and `Origin`
   headers, and they are served with a strict Content Security Policy.
@@ -233,30 +308,44 @@ README.txt                    End-user setup guide
 runtime\
   app.py                      Entry point, single instance, control panel HTTP API, exit-IP check
   split_app.py                SplitProxy: address settings, Route, Windows proxy switching, routed terminal
-  proxy.py                    Host/Local roles, SOCKS5 server, tunnel protocol, warm pool, TCP and UDP relay
+  proxy.py                    Host/Local/Proxy server roles, SOCKS5 server, tunnel protocol, warm pool, TCP and UDP relay
+  upstream.py                 Proxy server mode: SOCKS5 and HTTP proxy client (login, CONNECT, UDP ASSOCIATE)
   identity.py                 Certificate generation, DPAPI storage, pairing code format
   routing.py                  Local HTTP proxy (h11) and PAC script generation
   peer.py                     Same-user check for loopback connections
   windows_routes.py           Saves, applies and restores WinINet per-connection proxy settings
   tun.py                      All programs mode: sing-box configuration, elevation, helper lifecycle
   tun_helper.py               Elevated helper that runs sing-box
-  sing-box\                   sing-box 1.14.8 (GPL-3.0-or-later), LICENSE and NOTICE.txt
+  sing-box\                   sing-box 1.14.8 (GPL-3.0-or-later, Git LFS), LICENSE and NOTICE.txt
   panel.html / .css / .js     Control panel UI
   test_*.py, test_panel.js    Tests
   Lib\                        Bundled packages: cryptography, cffi, pycparser, h11
   python*.dll, python314.zip  Embedded CPython 3.14 for Windows x64
 ```
 
-`runtime/sing-box/sing-box.exe` is stored with Git LFS. Install Git LFS
-(`git lfs install`) before cloning, or run `git lfs pull` after cloning.
-Without it the file is a small text pointer. A GitHub "Download ZIP" also
-has only the pointer unless the repository's "Include Git LFS objects in
-archives" setting is on. In that case the first All programs Start downloads
-the official sing-box 1.14.8 release archive (about 32 MB) through the Host,
-checks the archive's and `sing-box.exe`'s SHA-256 against the values in
-`tun.py`, and installs `sing-box.exe` into `runtime\sing-box`. The panel
-shows the progress. If the download fails, the error names the archive to
-download by hand.
+### sing-box.exe and Git LFS
+
+`runtime/sing-box/sing-box.exe` (82 MB) is stored with Git LFS. These copies
+contain only a 133-byte text pointer in its place:
+
+* a Git clone made without Git LFS (fix: install Git LFS, then run
+  `git lfs pull`);
+* a GitHub "Download ZIP", unless the repository's "Include Git LFS objects
+  in archives" setting is on.
+
+Such a copy still works. At the first **All programs** Start, Local:
+
+1. downloads the official sing-box 1.14.8 release archive (about 32 MB) from
+   GitHub through its own HTTP proxy, so the download leaves from the Host.
+   The panel shows the progress, and **Cancel start** stops it;
+2. checks the archive's SHA-256 (`RELEASE_SHA256` in `tun.py`), extracts
+   `sing-box.exe` and checks its SHA-256 (`SING_BOX_SHA256`);
+3. puts the file in `runtime\sing-box` and continues with the
+   administrator prompt.
+
+If either check or the download fails, nothing is installed and the error
+names the archive to download by hand. Start waits up to 10 minutes in total,
+for a slow Host.
 
 ### Tunnel protocol (`PAP1`)
 
@@ -294,29 +383,40 @@ Python tests (Python 3.12 or later, with `h11` 0.16 and `cryptography`
 installed). Run them from the `runtime` folder:
 
 ```
-python -m unittest test_address_settings test_panel_cancel test_local_access test_tun
+python -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server
 ```
 
+* `test_proxy_server` runs Local against a fake SOCKS5 proxy and a fake HTTP
+  proxy on loopback: TCP, UDP, wrong passwords, an unreachable proxy, a
+  refused test destination, quiet UDP refusal on HTTP, the saved settings
+  (the password never reaches the panel), All programs mode through a proxy
+  (with Strict routing off), and refusing a proxy on this PC or a UDP relay
+  elsewhere in All programs mode.
 * `test_local_access` runs a real Host and Local on loopback: the SOCKS5
   password, the same-user check, pipelined and optimistic tunnels, the warm
-  pool, UDP round trips and filtering, and the message for an older Host.
+  pool, UDP round trips and filtering, the byte counts behind the speed
+  display, and the message for an older Host.
   When run as root on Linux with `setpriv` available, it also connects as user
   `nobody` to check that another user is refused.
 * `test_tun` checks the sing-box configuration and the helper protocol with a
   fake helper (no UAC prompt, no sing-box), including Local's full start in
-  All programs mode against a real Host.
+  All programs mode against a real Host. It also downloads a stand-in release
+  archive through a stand-in proxy and checks that a wrong archive or a wrong
+  `sing-box.exe` is refused without leaving files behind.
+* `test_panel.js` checks the panel's buttons in each state, the speed shown
+  from two readings, and the download progress message.
 
 Both commands pass on Linux with Python 3.12. The following command uses the
 bundled Windows runtime. It is untested:
 
 ```
 cd runtime
-python.exe -m unittest test_address_settings test_panel_cancel test_local_access test_tun
+python.exe -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server
 ```
 
 Not covered by automated tests: the WinINet switching, DPAPI encryption, the
-Windows same-user lookup, the UAC prompt, `tun_helper.py`, sing-box itself
-and the launcher.
+Windows same-user lookup, the UAC prompt, `tun_helper.py`, sing-box itself,
+the sing-box download from GitHub through a real Host, and the launcher.
 
 ## Known limitations
 
@@ -337,5 +437,16 @@ and the launcher.
 * Relayed TCP connections have no idle timeout. UDP associations close after
   5 minutes without datagrams.
 * The tunnel port (8443) can only be changed in code.
+* **Other VPNs' Wintun adapters.** According to Wintun's source code, every
+  time a Wintun adapter is created, opened or closed, Wintun deletes all
+  Wintun adapters on the PC that are disabled or report a problem, whatever
+  program they belong to. All programs mode creates and closes one at every
+  Start and Stop. A VPN that keeps a disabled Wintun adapter while
+  disconnected (possibly Astrill) may lose it. sing-box embeds Wintun, so
+  this program can't switch the cleanup off. Not verified on Windows.
+* **HTTP proxies** carry TCP only, and some allow `CONNECT` only to port 443,
+  which breaks plain `http://` sites and other ports through them.
+* **Proxy server mode with All programs** refuses a proxy program running on
+  this PC; use Edge & Chrome for one.
 
 See [version.md](version.md) for the version history.

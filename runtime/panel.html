@@ -5,8 +5,9 @@
 <header><h1>Start / Stop Proxy</h1><span id="status" role="status">Opening</span></header>
 <section class="card">
 <fieldset id="roles"><legend>This computer</legend><div class="choices">
-<label><input type="radio" name="role" value="main">Host<small>Shares its Internet connection</small></label>
-<label><input type="radio" name="role" value="end" checked>Local<small>Uses the Host's connection</small></label>
+<label><input type="radio" name="role" value="main">Host<small>Shares its connection</small></label>
+<label><input type="radio" name="role" value="end" checked>Local<small>Uses the Host</small></label>
+<label><input type="radio" name="role" value="proxy">Proxy server<small>SOCKS5 or HTTP proxy</small></label>
 </div></fieldset>
 <div id="mainFields" hidden><div class="row"><span>Host listener</span><strong id="mainAddr"></strong></div>
 <div id="pairBox" hidden><button class="secondary" id="reveal">Show pairing code</button>
@@ -16,12 +17,27 @@
 <fieldset id="modes"><legend>Route</legend><div class="choices">
 <label><input type="radio" name="mode" value="browser" checked>Edge &amp; Chrome<small>Browsers that use the Windows proxy</small></label>
 <label><input type="radio" name="mode" value="all">All programs<small>All TCP and UDP traffic (admin approval)</small></label>
-</div></fieldset>
+</div>
+<label class="check" id="strictBox" hidden><input type="checkbox" id="strict" checked><span>Strict routing</span><small>Blocks DNS and IPv6 leaks. Turn it off if an emulator such as MuMu Player has no network.</small></label>
+</fieldset>
 <div id="inputBox"><label for="pair">Host pairing code</label>
 <input id="pair" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the code from the Host"></div>
 <div id="addressView"><div class="row"><span>Host IP</span><strong id="viaAddr"></strong></div>
 <div class="row"><span>Direct IP</span><strong id="directAddr"></strong></div>
 <div class="address-controls"><button class="secondary" id="editAddresses" disabled>Edit addresses</button><small id="editHint">Stop the proxy to change addresses.</small></div></div>
+<div id="proxyView" hidden><div class="row"><span>Proxy server</span><strong id="proxyAddr"></strong></div>
+<div class="row"><span>Direct IP</span><strong id="proxyDirect"></strong></div>
+<div class="address-controls"><button class="secondary" id="editProxy" disabled>Edit proxy</button><small id="proxyHint">Stop the proxy to change it.</small></div></div>
+<div id="proxyEditor" hidden>
+<div class="fields"><div><label for="proxyKind">Type</label><select id="proxyKind"><option value="socks5">SOCKS5</option><option value="http">HTTP</option></select></div>
+<div><label for="proxyHost">Proxy IP or name</label><input type="text" id="proxyHost" spellcheck="false" autocomplete="off" maxlength="253" placeholder="203.0.113.5"></div>
+<div><label for="proxyPort">Port</label><input type="text" id="proxyPort" inputmode="numeric" spellcheck="false" autocomplete="off" maxlength="5" placeholder="1080"></div></div>
+<div class="fields two"><div><label for="proxyUser">User name</label><input type="text" id="proxyUser" spellcheck="false" autocomplete="off" maxlength="255" placeholder="Optional"></div>
+<div><label for="proxyPassword">Password</label><input type="password" id="proxyPassword" spellcheck="false" autocomplete="new-password" maxlength="255" placeholder="Optional"></div></div>
+<label for="proxyDirectIps">Direct IP (It does not go through the proxy.)</label>
+<textarea id="proxyDirectIps" rows="2" spellcheck="false" maxlength="1500" placeholder="Optional · one IPv4 address per line"></textarea>
+<div class="address-controls"><button id="saveProxy">Save proxy</button><button class="secondary" id="cancelProxy">Cancel</button></div>
+</div>
 <div id="addressEditor" hidden>
 <label for="mainIp">Host IP</label>
 <input type="text" id="mainIp" spellcheck="false" autocomplete="off" maxlength="15" placeholder="The Host's public IPv4 address">
@@ -37,6 +53,7 @@
 <ol><li><b>On the Host</b>, choose <b>Host</b> and click <b>Start proxy</b>, then copy the pairing code. The Host needs no address settings.</li>
 <li><b>Allow the incoming connection.</b> Allow inbound TCP <code>8443</code> on the Host, ideally only from Local's public IP. If a router is in front of the Host, forward that port to it.</li>
 <li><b>On Local</b>, choose <b>Local</b>, enter the <b>Host IP</b> (and any <b>Direct IP</b>) under <b>Edit addresses</b>, paste the pairing code and click <b>Start proxy</b>.</li>
+<li><b>Proxy server</b> instead of a Host: choose <b>Proxy server</b>, enter the proxy's type, address, port, user name and password under <b>Edit proxy</b>, then <b>Start proxy</b>.</li>
 <li><b>Route</b>: <b>Edge &amp; Chrome</b> switches the Windows proxy setting. <b>All programs</b> sends every program, including UDP, through the Host and asks for administrator approval at each start.</li></ol>
 <p><b>Check exit IP</b> tests the tunnel. For command-line tools in Edge &amp; Chrome mode, use <b>Open routed terminal</b>. See README.txt for MuMuPlayer.</p>
 </details>

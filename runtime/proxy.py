@@ -11,6 +11,7 @@ import struct
 import time
 
 from identity import TLS_NAME, load, make_code, parse_code, save, server_context, server_identity
+from upstream import ProxyRefused, UpstreamUdp
 
 MAIN_PORT = 8443
 LISTEN_ALL = "0.0.0.0"  # Host accepts the tunnel on every network interface.
@@ -301,6 +302,69 @@ async def relay(plain_r, plain_w, tls_r, tls_w, confirm=None, meter=None):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def pipe(plain_r, plain_w, far_r, far_w, meter=None):
+    """Proxy server mode: copy both ways between the application and the proxy server's
+    stream, keeping half-closes, and count the bytes for the speed display."""
+    meter = meter or Meter()
+
+    async def copy(source, dest, up):
+        while data := await source.read(CHUNK):
+            await send(dest, data)
+            if up:
+                meter.up += len(data)
+            else:
+                meter.down += len(data)
+        if dest.can_write_eof():
+            dest.write_eof()
+            await dest.drain()
+
+    tasks = [asyncio.create_task(copy(plain_r, far_w, True)), asyncio.create_task(copy(far_r, plain_w, False))]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def relay_udp_upstream(control, udp, upstream_control, relay, meter=None):
+    """Proxy server mode: carry one SOCKS5 UDP association through the proxy's UDP relay."""
+    meter = meter or Meter()
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(relay[0], relay[1], family=socket.AF_INET, type=socket.SOCK_DGRAM)
+    relay = infos[0][4]
+
+    def deliver(payload):
+        meter.down += len(payload)
+        if udp.peer is not None:
+            udp.transport.sendto(b"\0\0\0" + payload, udp.peer)
+
+    far, _ = await loop.create_datagram_endpoint(lambda: UpstreamUdp(relay, deliver),
+                                                 remote_addr=relay, family=socket.AF_INET)
+
+    async def up():
+        while True:
+            payload = await udp.queue.get()
+            far.sendto(b"\0\0\0" + payload)
+            meter.up += len(payload)
+
+    async def hold(reader):
+        while await reader.read(4096):
+            pass
+
+    # The association ends when the application or the proxy server closes its control
+    # connection, or after UDP_IDLE seconds without datagrams.
+    tasks = [asyncio.create_task(up()), asyncio.create_task(hold(control)),
+             asyncio.create_task(hold(upstream_control))]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        far.close()
+
+
 class Proxy:
     def __init__(self, folder, main_ip="", main_port=MAIN_PORT, local_port=LOCAL_PORT):
         self.folder = folder
@@ -316,6 +380,8 @@ class Proxy:
         self.fingerprint = b""
         self.token = b""
         self.count = 0
+        self.upstream = None                 # proxy server mode: an upstream.Upstream
+        self.pin_upstream = False            # All programs: UDP relays must be upstream.ips
         self.meter = Meter()
         self.last = ""
         self.pool = []                       # (expires, reader, writer), verified and unused
@@ -343,6 +409,8 @@ class Proxy:
                 raise ValueError("Stop the current role before starting another.")
             if role == "end" and not self.main_ip:
                 raise ValueError("Enter the Host IP first (Edit addresses).")
+            if role == "proxy" and self.upstream is None:
+                raise ValueError("Enter the proxy server first (Edit proxy).")
             self.last, self.count = "", 0
             try:
                 if role == "main":
@@ -365,8 +433,16 @@ class Proxy:
                     _, probe = await self.remote(b"P")
                     probe.close()
                     addr, port, handler = LOCAL_IP, self.local_port, self.serve_end
+                elif role == "proxy":
+                    try:
+                        await self.upstream.check()
+                    except ProxyRefused as exc:
+                        # A proxy that only refuses the test destination still works.
+                        if exc.fault:
+                            raise ValueError(str(exc)) from exc
+                    addr, port, handler = LOCAL_IP, self.local_port, self.serve_end
                 else:
-                    raise ValueError("Choose Host or Local.")
+                    raise ValueError("Choose Host, Local or Proxy server.")
                 try:
                     tls_options = ({"ssl": self.context, "ssl_handshake_timeout": TIMEOUT,
                                     "ssl_shutdown_timeout": 2} if role == "main" else {})
@@ -624,8 +700,25 @@ class Proxy:
                 # request is on its way, so its first data (a TLS ClientHello, say) travels
                 # with it. If the Host then refuses, the application sees the connection close.
                 try:
-                    req, _, _ = await read_target(reader, udp=True)
-                    if req[1] == 3:
+                    req, host, port = await read_target(reader, udp=True)
+                    if self.role == "proxy":
+                        # Proxy server mode: wait for the proxy's answer, so a refusal
+                        # reaches the application as a SOCKS5 error.
+                        if req[1] == 3:
+                            rr, remote, udp_relay = await self.upstream.udp_associate()
+                            infos = await asyncio.get_running_loop().getaddrinfo(
+                                udp_relay[0], udp_relay[1], family=socket.AF_INET, type=socket.SOCK_DGRAM)
+                            udp_relay = infos[0][4]
+                            if self.pin_upstream and udp_relay[0] not in self.upstream.ips:
+                                # Only the proxy's own addresses stay off the virtual adapter:
+                                # datagrams to another relay address would loop back here.
+                                raise ProxyRefused(7, "The proxy's UDP relay is at another address, "
+                                                      "which All programs mode can't use.", fault=False)
+                            _, udp = await asyncio.get_running_loop().create_datagram_endpoint(
+                                LocalUdp, local_addr=(LOCAL_IP, 0), family=socket.AF_INET)
+                        else:
+                            rr, remote = await self.upstream.connect(host, port)
+                    elif req[1] == 3:
                         # UDP waits for the Host's "Y": a Host without UDP support says nothing.
                         rr, remote = await self.remote(b"U")
                         _, udp = await asyncio.get_running_loop().create_datagram_endpoint(
@@ -635,6 +728,10 @@ class Proxy:
                     result = 0
                 except Refused as exc:
                     result = exc.code
+                except ProxyRefused as exc:
+                    result = exc.code
+                    if exc.fault:  # the proxy itself failed, not just this destination
+                        self.last = str(exc)[:240]
                 except (ValueError, OSError, EOFError) as exc:
                     self.last = str(exc)[:240]
                     result = 1
@@ -643,7 +740,12 @@ class Proxy:
                 if result != 0:
                     return
             self.count += 1
-            if udp:
+            if self.role == "proxy":
+                if udp:
+                    await relay_udp_upstream(reader, udp, rr, udp_relay, self.meter)
+                else:
+                    await pipe(reader, writer, rr, remote, self.meter)
+            elif udp:
                 await relay_udp_local(reader, udp, rr, remote, self.meter)
             else:
                 await relay(reader, writer, rr, remote, confirm=self.confirm, meter=self.meter)

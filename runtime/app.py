@@ -43,8 +43,8 @@ def detect_role(main_ip):
 
 
 async def check_ip(proxy):
-    if not proxy.listener or proxy.role != "end":
-        raise ValueError("Start Local first.")
+    if not proxy.listener or proxy.role not in ("end", "proxy"):
+        raise ValueError("Start Local or Proxy server first.")
     host = "api.ipify.org"
     w = None
     try:
@@ -54,7 +54,8 @@ async def check_ip(proxy):
                 # Local connects optimistically, so a Host-side failure shows up here.
                 await w.start_tls(ssl.create_default_context(), server_hostname=host)
             except (OSError, EOFError) as exc:
-                raise ValueError(proxy.last or "The Host could not connect to the IP-check service.") from exc
+                raise ValueError(proxy.last or ("The proxy server" if proxy.role == "proxy" else "The Host")
+                                 + " could not connect to the IP-check service.") from exc
             await send(w, b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\nAccept: text/plain\r\n\r\n")
             head = (await r.readuntil(b"\r\n\r\n")).decode("ascii", "replace")
             if head.split(" ", 2)[1] != "200":
@@ -114,8 +115,9 @@ class Panel(http.server.ThreadingHTTPServer):
         if path == "/api/start":
             if self.start_task is not None:
                 raise ValueError("A start operation is already in progress.")
+            options = {"strict": data["strict"]} if "strict" in data else {}
             task = asyncio.create_task(p.start(data.get("role", ""), data.get("code", "").strip(),
-                                               data.get("mode", "")))
+                                               data.get("mode", ""), **options))
             self.start_task = task
             try:
                 return await task
@@ -125,6 +127,11 @@ class Panel(http.server.ThreadingHTTPServer):
                 self.start_task = None
         if path == "/api/addresses":
             result = await p.configure(data.get("main_ip", ""), data.get("direct_ips", ""))
+            return {**result, "preferred": self.preferred}
+        if path == "/api/proxy":
+            result = await p.configure_proxy(data.get("kind", ""), data.get("host", ""), data.get("port", ""),
+                                             data.get("user", ""), data.get("password", ""),
+                                             data.get("keep_password", "") == "1", data.get("direct_ips", ""))
             return {**result, "preferred": self.preferred}
         if path == "/api/stop":
             await self.cancel_start()
@@ -178,7 +185,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(403, {"error": "Open the control panel from the program."})
         try:
             n = int(self.headers.get("Content-Length", "0"))
-            if n < 0 or n > 2048:
+            if n < 0 or n > 4096:
                 raise ValueError("Invalid request size.")
             data = json.loads(self.rfile.read(n))
             if not isinstance(data, dict) or any(not isinstance(v, str) for v in data.values()):
@@ -258,7 +265,7 @@ def run():
 
     panel.action = dispatch
     thread.start()
-    if role == "end":
+    if role in ("end", "proxy"):
         # Guest Wi-Fi can retain its local proxy setting between launches.
         # Keep it usable with end-PC egress even before the first Start.
         try:

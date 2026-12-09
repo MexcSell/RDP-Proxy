@@ -10,6 +10,8 @@ if (location.hash) {
 }
 let sample = null, rates = null, polled = 0, progressShown = false;
 let current = null, busy = false, closed = false, lastError = "", checking = null, editing = false, starting = false, stopping = false, prompted = false, pickRole = false;
+let proxyEditing = false, proxyPrompted = false;
+const KIND = {socks5: "SOCKS5", http: "HTTP"};
 function message(value, error = false) {
   $("message").textContent = value;
   $("message").hidden = !value;
@@ -42,13 +44,16 @@ function render() {
   if (!current || closed) return;
   const running = current.running;
   const connecting = starting || Boolean(current.starting);
-  const isMain = role() === "main";
+  const isMain = role() === "main", isProxy = role() === "proxy", isLocal = role() === "end";
+  // Older programs serving this panel know nothing of proxy servers.
+  const hasProxy = "proxy_server" in current, server = current.proxy_server;
+  const needsProxy = isProxy && hasProxy && !server;
   // A process started before an update may still serve the newer panel files.
   const canEdit = typeof current.main_ip === "string" && Array.isArray(current.direct_ips);
   const mainIp = canEdit ? current.main_ip : current.main.split(":")[0];
   const directIps = canEdit ? current.direct_ips : [];
   // Only Local needs addresses: the Host listens on every interface.
-  const needsAddress = canEdit && !mainIp && !isMain;
+  const needsAddress = canEdit && !mainIp && isLocal;
   const allMode = (running ? current.mode : mode()) === "all";
   $("status").textContent = connecting ? "Connecting..." : running ? "Running" : "Stopped";
   $("status").classList.toggle("on", running && !connecting);
@@ -58,16 +63,28 @@ function render() {
   $("mainFields").hidden = !isMain;
   $("endFields").hidden = isMain;
   $("pairBox").hidden = !running || !isMain;
-  $("inputBox").hidden = running;
+  $("inputBox").hidden = running || !isLocal;
+  $("strictBox").hidden = !allMode || !hasProxy;
+  $("strict").disabled = busy || running || connecting;
+  $("proxyView").hidden = !isProxy || proxyEditing;
+  $("proxyEditor").hidden = !isProxy || !proxyEditing;
+  $("proxyAddr").textContent = !hasProxy ? "Restart Open-Proxy.cmd to use a proxy server" : server
+    ? KIND[server.kind] + " \u00b7 " + server.host + ":" + server.port + (server.user ? " \u00b7 " + server.user : "") : "Not set";
+  $("proxyDirect").textContent = server && server.direct_ips.length ? server.direct_ips.join(", ") : "None";
+  $("editProxy").disabled = busy || running || connecting || proxyEditing || !hasProxy;
+  $("proxyHint").hidden = !running && !needsProxy;
+  $("proxyHint").textContent = needsProxy ? "Enter the proxy server before starting." : "Stop the proxy to change it.";
+  $("saveProxy").disabled = busy || running;
+  $("cancelProxy").disabled = busy;
   $("pair").placeholder = current.paired ? "Saved pairing code · leave blank to reuse" : "Paste the code from the Host";
   // The address editor belongs to Local; an open editor must not block the Host.
-  $("start").disabled = busy || running || connecting || (editing && !isMain) || needsAddress;
+  $("start").disabled = busy || running || connecting || (editing && isLocal) || (proxyEditing && isProxy) || needsAddress || needsProxy || (isProxy && !hasProxy);
   $("editAddresses").disabled = busy || running || connecting || editing || !canEdit;
   $("editHint").hidden = canEdit && !running && !needsAddress;
   $("editHint").textContent = !canEdit ? "Exit program, then restart Open-Proxy.cmd to enable address editing."
     : needsAddress ? "Enter the Host IP before starting." : "Stop the proxy to change addresses.";
-  $("addressEditor").hidden = !editing;
-  $("addressView").hidden = editing;  // The editor shows the same values.
+  $("addressEditor").hidden = !editing || !isLocal;
+  $("addressView").hidden = editing || !isLocal;  // The editor shows the same values.
   $("saveAddresses").disabled = busy || running;
   $("cancelAddresses").disabled = busy;
   $("mainIp").disabled = busy || running;
@@ -102,6 +119,7 @@ async function refresh(first = false) {
     pickRole = false;
   }
   if ((state.running || first) && state.mode) pick("mode", state.mode);
+  if ((state.running || first) && typeof state.strict === "boolean") $("strict").checked = state.strict;
   render();
   promptForAddress();
   // A missing sing-box.exe is downloaded during Start: show how far it got.
@@ -118,6 +136,18 @@ async function act(fn) {
 function promptForAddress() {
   // Local can't start without a Host IP, so open the editor once when it is missing.
   if (!prompted && current && !current.running && current.main_ip === "" && role() === "end") {prompted = true; openEditor();}
+  if (!proxyPrompted && current && !current.running && current.proxy_server === null && role() === "proxy") {proxyPrompted = true; openProxyEditor();}
+}
+function openProxyEditor() {
+  const server = current.proxy_server;
+  $("proxyKind").value = server ? server.kind : "socks5";
+  $("proxyHost").value = server ? server.host : "";
+  $("proxyPort").value = server ? String(server.port) : "";
+  $("proxyUser").value = server ? server.user : "";
+  $("proxyPassword").value = "";  // the saved password never comes back to the panel
+  $("proxyPassword").placeholder = server && server.password_saved ? "Saved \u00b7 leave blank to keep" : "Optional";
+  $("proxyDirectIps").value = server ? server.direct_ips.join("\n") : "";
+  proxyEditing = true; render(); $("proxyHost").focus();
 }
 document.querySelectorAll("input[name=role]").forEach(x => x.onchange = () => {message(""); render(); promptForAddress();});
 document.querySelectorAll("input[name=mode]").forEach(x => x.onchange = () => {message(""); render();});
@@ -127,6 +157,15 @@ function openEditor() {
   editing = true; render(); $("mainIp").focus();
 }
 $("editAddresses").onclick = openEditor;
+$("editProxy").onclick = openProxyEditor;
+$("cancelProxy").onclick = () => { proxyEditing = false; $("proxyPassword").value = ""; render(); };
+$("saveProxy").onclick = () => act(async () => {
+  const password = $("proxyPassword").value;
+  current = await api("proxy", {kind:$("proxyKind").value, host:$("proxyHost").value.trim(), port:$("proxyPort").value.trim(),
+    user:$("proxyUser").value.trim(), password, keep_password: password ? "0" : "1", direct_ips:$("proxyDirectIps").value});
+  $("proxyPassword").value = ""; proxyEditing = false;
+  message("Proxy server saved. Start the proxy to use it.");
+});
 $("cancelAddresses").onclick = () => { editing = false; render(); };
 $("saveAddresses").onclick = () => act(async () => {
   current = await api("addresses", {main_ip:$("mainIp").value.trim(), direct_ips:$("directIps").value});
@@ -135,14 +174,17 @@ $("saveAddresses").onclick = () => act(async () => {
 });
 $("start").onclick = () => act(async () => {
   starting = true; progressShown = false; render();
+  let result = {};
   try {
+  const via = role() === "proxy" ? "the proxy server" : "the Host";
   message(role() === "main" ? "Starting listener…" : mode() === "all"
-    ? "Connecting to the Host… Approve the administrator prompt to route all programs." : "Connecting to the Host…");
-  await api("start", {role:role(), code:$("pair").value.trim(), mode:mode()});
+    ? "Connecting to " + via + "… Approve the administrator prompt to route all programs." : "Connecting to " + via + "…");
+  result = await api("start", {role:role(), code:$("pair").value.trim(), mode:mode(), strict:$("strict").checked ? "on" : "off"});
   } finally { starting = false; }
   $("pair").value = ""; lastError = "";
-  message(role() === "main" ? "Ready. Share the pairing code with Local." : mode() === "all"
-    ? "All programs now use the Host's connection." : "Windows routing is on. Open a new page in Edge or Chrome.");
+  message((role() === "main" ? "Ready. Share the pairing code with Local." : mode() === "all"
+    ? "All programs now use " + (role() === "proxy" ? "the proxy server." : "the Host's connection.")
+    : "Windows routing is on. Open a new page in Edge or Chrome.") + (result.note ? " " + result.note : ""));
 });
 $("stop").onclick = async () => {
   if (stopping || closed) return;
@@ -171,6 +213,7 @@ $("check").onclick = async () => {
   message("Checking the public IPv4 address through your proxy…");
   try {
     const check = await api("check", {}, checking.signal);
+    if (current.role === "proxy") { message("Exit IP: " + check.ip + " · through the proxy server."); return; }
     const expected = current.main_ip || current.main.split(":")[0], match = check.ip === expected;
     message("Exit IP: " + check.ip + (match ? " · Matches the Host IP." : " · Different from " + expected + ". Check the Host site's upstream NAT."), !match);
   } catch(e) {

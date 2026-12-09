@@ -4,9 +4,13 @@ Extract the ZIP and double-click Open-Proxy.cmd. Python is included.
 Use the same ZIP on both PCs, and update both: the Host and Local must run
 the same version. Exit an older copy first so the new one can use its ports.
 
-Two roles:
-  Host    shares its Internet connection. It needs no address settings.
-  Local   uses the Host's connection. You enter the Host IP here.
+Three choices under "This computer":
+  Host           shares its Internet connection. It needs no address
+                 settings.
+  Local          uses the Host's connection. You enter the Host IP here.
+  Proxy server   uses a SOCKS5 or HTTP proxy server instead of a Host. You
+                 enter the proxy's address, port, user name and password.
+                 See PROXY SERVER below.
 
 FIRST USE
 
@@ -67,8 +71,26 @@ All programs
                                         TCP, which the tunnel carries better
   IPv6                                  Blocked, so programs use IPv4 *
 
-  * Designed this way but not yet verified on Windows. On the first run,
-    open a DNS leak test and an IPv6 test site to confirm.
+  * With Strict routing on (the default). Designed this way but not yet
+    verified on Windows. On the first run, open a DNS leak test and an IPv6
+    test site to confirm.
+
+  Strict routing (a check box under Route, All programs only)
+    On:  Windows blocks name lookups that bypass the adapter, and IPv6 is
+         blocked, so nothing leaks past the Host. Some programs that run
+         their own network engine, such as VirtualBox-based emulators like
+         MuMu Player, may lose their network.
+    Off: such programs can look up names again, but Windows may send some
+         lookups, and all IPv6 traffic, over Local's own connection.
+    The choice is remembered.
+
+  Other VPN programs (Astrill and others): All programs mode uses the
+  Wintun network driver. According to Wintun's source code, each time an
+  adapter starts or stops, Wintun deletes every Wintun adapter on the PC
+  that is disabled or shows an error, whichever program it belongs to. If
+  another VPN keeps a disabled Wintun adapter while it is disconnected,
+  that adapter may disappear. Until this is resolved, connect that VPN
+  first (so its adapter is enabled) or use Edge & Chrome.
 
 Enter the literal IP in the app or URL for a Direct IP rule. A hostname that
 resolves to the same IP has its own routing decision. The tunnel supports
@@ -109,8 +131,11 @@ ping the Host IP from Local.
 
 OPTIONAL FOR MUMUPLAYER ON LOCAL
 
-In All programs mode MuMu needs no setting: its traffic goes through the
-Host with everything else.
+In All programs mode MuMu's traffic should go through the Host with
+everything else, but this is untested. If MuMu has no network there, turn
+Strict routing off (see above; also untested for MuMu). If MuMu shows
+Local's own IP, check that MuMu's network bridging is off: in bridge mode
+MuMu bypasses Windows routing, and no setting of this program can catch it.
 
 In Edge & Chrome mode, Android uses its own Wi-Fi proxy settings. Start the
 program on Local. In MuMu's Android settings, edit the connected Wi-Fi
@@ -145,6 +170,40 @@ Chromium proxy support: https://chromium.googlesource.com/chromium/src/+/HEAD/ne
 Android system proxy: https://developer.android.com/studio/run/emulator-networking-proxy
 WinINet connection options: https://learn.microsoft.com/windows/win32/wininet/setting-and-retrieving-internet-options
 sing-box (All programs mode): https://github.com/SagerNet/sing-box
+
+PROXY SERVER
+
+Use this instead of a Host when you have a SOCKS5 or HTTP proxy server
+(for example from a proxy provider). No Host PC and no pairing code are
+needed.
+
+1. Choose Proxy server. The proxy editor opens on first use.
+2. Choose the Type (SOCKS5 or HTTP) and enter the proxy's IP or name, its
+   Port, and the User name and Password if it needs them. Add any Direct IP
+   addresses that should not go through the proxy (one per line,
+   optional; this list is separate from Local's). Click Save proxy.
+3. Choose the Route and click Start proxy. Start checks that the proxy
+   answers and accepts the user name and password.
+
+Settings are saved encrypted on this computer. The password is never shown
+again; to keep it, leave the Password field empty when you edit the proxy.
+Check exit IP shows the address that websites see.
+
+Things to know:
+  * The connection to the proxy is not encrypted by this program (unlike
+    the Host tunnel). HTTPS sites stay encrypted end to end, but the proxy
+    provider, and anyone on the way to it, can see which sites you visit,
+    and an HTTP proxy can read the user name and password.
+  * UDP (games, voice calls) only works with a SOCKS5 proxy that supports
+    UDP. HTTP proxies carry TCP only. The panel says so after Start.
+  * HTTP proxies: all traffic is tunnelled with CONNECT. Some HTTP proxies
+    allow CONNECT only to port 443 (HTTPS); then plain http:// sites and
+    other ports do not work through them. In All programs mode, name lookups
+    use DNS over HTTPS (port 443) so that they work with such proxies.
+  * A proxy program running on this same PC (address 127.0.0.1 or one of
+    this PC's own addresses) works with Edge & Chrome only. All programs
+    mode refuses it, because that program's own traffic would loop back
+    into it.
 
 CHANGING ADDRESSES
 

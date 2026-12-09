@@ -10,6 +10,12 @@ the version number.
 Changes since 0.1.0, not yet given a version number. **Update both PCs**:
 All programs mode needs a Host of this version, and the roles were renamed.
 
+**Git history was rewritten** to move `sing-box.exe` into Git LFS: every
+commit ID changed (`a0df3ce` → `41f9d70`, `6c2d526` → `831ceab`, `7da3c06`
+→ `9b9d772`). A clone that still has the old IDs must be cloned again, or
+reset with `git fetch` and `git reset --hard origin/main`; a plain `git pull`
+fails or brings the 82 MB file back into the history.
+
 ### Changed
 
 * Roles renamed in the control panel and messages: Main computer → **Host**,
@@ -23,9 +29,38 @@ All programs mode needs a Host of this version, and the roles were renamed.
 * The program remembers the last role and Route and preselects them.
 * The control panel is compact: every state fits in a 700 × 700 window
   without scrolling (the optional help section, when opened, may scroll).
+* The panel waits up to 10 minutes for **Start** (was 150 seconds), so a
+  sing-box download over a slow Host and the administrator prompt both fit.
+* The connection counter under the buttons now reads "42 connections" and
+  sits in the speed line.
+* README.txt no longer claims that MuMu Player needs no setting in All
+  programs mode: it explains Strict routing and MuMu's bridge mode instead.
+* The panel accepts requests of up to 4096 bytes (was 2048), for the proxy
+  settings.
+
+### Known issue
+
+* Astrill's virtual network adapter was reported to disappear. Wintun's
+  source code removes every disabled or failed Wintun adapter on the PC
+  whenever an adapter is created, opened or closed, which All programs mode
+  does at each Start and Stop. If Astrill keeps a disabled Wintun adapter
+  while disconnected, that would explain it. Not confirmed yet: it needs the
+  adapter's driver provider from Device Manager.
 
 ### Added
 
+* **Proxy server** as a third choice under *This computer*: Local's traffic
+  goes to a SOCKS5 or HTTP proxy (type, address or name, port, user name,
+  password) instead of a Host, with its own Direct IP list, both Routes,
+  Check exit IP and the speed display. The settings are saved
+  DPAPI-encrypted in `proxy-server.bin`; the panel never receives the saved
+  password back. UDP works through SOCKS5 proxies that support it. In All
+  programs mode, DNS goes over HTTPS through the proxy, and a proxy on this
+  PC is refused (it would loop).
+* **Strict routing** check box for All programs mode (on by default,
+  remembered): sing-box's `strict_route`. Turning it off is meant for
+  programs such as MuMu Player that lose their network with it on, at the
+  cost of possible DNS and IPv6 leaks.
 * **Route** choice on Local: **Edge & Chrome** (the Windows proxy setting, as
   before) or **All programs**: a virtual network adapter (sing-box 1.14.8 with
   Wintun) sends every program's TCP and UDP traffic through the Host. It asks
@@ -36,16 +71,17 @@ All programs mode needs a Host of this version, and the roles were renamed.
   operation on the Host, with the same public-address check per datagram.
 * Bundled `runtime\sing-box\` (sing-box.exe, 82 MB, GPL-3.0-or-later, with
   LICENSE and NOTICE.txt). The elevated helper only runs the file with the
-  pinned SHA-256.
-* `sing-box.exe` is stored in Git LFS (`.gitattributes`). Clone with Git LFS
-  installed, or run `git lfs pull`, to get the real file.
+  pinned SHA-256. The file is stored in Git LFS (`.gitattributes`).
 * If `sing-box.exe` is missing or wrong (such as the Git LFS pointer in a
-  clone without Git LFS or a GitHub ZIP), All programs mode now downloads the
+  clone without Git LFS or a GitHub ZIP), All programs mode downloads the
   official 1.14.8 release archive through the Host at Start, instead of
-  stopping with "not the expected file". The archive and `sing-box.exe` must
-  both match pinned SHA-256 values; the panel shows the download progress.
+  stopping with "runtime\sing-box\sing-box.exe is not the expected file".
+  The archive and `sing-box.exe` must both match pinned SHA-256 values; the
+  panel shows the download progress. See *sing-box.exe and Git LFS* in
+  [readme.md](readme.md).
 * Network speed in the control panel while running: ↓ download and ↑ upload
-  through the tunnel, updated every second, with totals since launch.
+  through the tunnel in Kbps or Mbps, updated every second, with totals since
+  launch. On the Host, ↑ is what it sends to Local.
 
 ### Faster
 
@@ -63,14 +99,22 @@ All programs mode needs a Host of this version, and the roles were renamed.
 
 Tested on Linux with Python 3.12, not with the bundled Windows runtime:
 
-* 31 Python tests and the control panel test pass. They include a real Host
+* 44 Python tests and the control panel test pass. They include a real Host
   and Local on loopback (TCP, UDP, warm pool, optimistic connect, an older
-  Host without UDP), and All programs mode with a fake elevated helper
-  (including stopping when sing-box exits on its own).
-* The control panel was rendered with Chromium at 700 × 700 in six states
+  Host without UDP, byte counts in both directions), All programs mode with a
+  fake elevated helper (including stopping when sing-box exits on its own),
+  the sing-box download with a stand-in archive and proxy (good file,
+  wrong archive, wrong `sing-box.exe`), and proxy server mode against fake
+  SOCKS5 and HTTP proxies (TCP, UDP, logins, settings, All programs mode).
+  The proxy server tests also pass with no network access.
+* In Chromium, the proxy server flow was clicked through (save, Start,
+  Check exit IP) with no script errors.
+* The control panel was rendered with Chromium at 700 × 700 in ten states
   (Local first use, Local editing addresses, Local running in each Route,
   Local stopped with a 700-character start error, Host running with the
-  pairing code shown). None needs scrolling.
+  pairing code shown, Local with Strict routing, Proxy server first use,
+  editing and running), with simulated traffic in the speed line. None needs
+  scrolling.
 * The sing-box configuration was written against the 1.14.8 documentation and
   compared with v2rayN's Windows TUN template. It has **not** been run: this
   environment can't run sing-box or Windows.
@@ -79,9 +123,11 @@ The sing-box download was run once against the real GitHub release (the
 pinned hashes match); its route through Local's HTTP proxy and the Host was
 tested with a stand-in proxy.
 
-Not run: anything on Windows, in particular the UAC prompt, `tun_helper.py`,
-sing-box with the generated configuration, the virtual adapter's routes and
-DNS, and whether IPv6 and DNS really stay off Local's own connection.
+Not run: a real SOCKS5 or HTTP proxy server, and anything on Windows, in
+particular the UAC prompt, `tun_helper.py`, sing-box with the generated
+configuration (including Strict routing off and DNS over HTTPS), the virtual
+adapter's routes and DNS, and whether IPv6 and DNS really stay off Local's
+own connection.
 
 ## 0.1.0 (2026-12-09)
 

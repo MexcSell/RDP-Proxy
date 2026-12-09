@@ -83,5 +83,25 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   delete state.progress;
   await vm.runInContext('refresh()',context);
   assert.match(nodes.message.textContent,/administrator prompt/);
+  // Proxy server role: Start waits for a saved proxy, and the editor opens once.
+  Object.assign(state,{running:false, starting:false, role:'', preferred:'proxy', proxy_server:null, strict:true, mode:'all'});
+  delete state.progress;
+  radios.role.value='proxy';
+  await vm.runInContext('starting=false; refresh()',context);
+  assert.equal(nodes.start.disabled,true);
+  assert.equal(nodes.proxyEditor.hidden,false);
+  assert.equal(nodes.inputBox.hidden,true);          // no pairing code for a proxy server
+  assert.equal(nodes.addressView.hidden,true);
+  assert.equal(nodes.strictBox.hidden,false);        // All programs: strict routing choice
+  vm.runInContext('proxyEditing=false',context);
+  state.proxy_server={kind:'socks5', host:'proxy.example.com', port:1080, user:'alice', password_saved:true, direct_ips:['192.0.2.7']};
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.start.disabled,false);
+  assert.equal(nodes.proxyAddr.textContent,'SOCKS5 \u00b7 proxy.example.com:1080 \u00b7 alice');
+  assert.equal(nodes.proxyDirect.textContent,'192.0.2.7');
+  vm.runInContext('openProxyEditor()',context);
+  assert.equal(nodes.proxyPassword.value,'');        // the saved password is never filled in
+  assert.match(nodes.proxyPassword.placeholder,/leave blank to keep/);
+  assert.equal(nodes.start.disabled,true);           // not while the editor is open
   console.log('Panel status compatibility and cancellation controls tests passed.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -49,23 +49,35 @@ LOCAL_NETWORKS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/
 START_TIMEOUT = 120  # The administrator prompt waits for the user.
 
 
-def build_config(main_ip, direct_ips, socks_port, socks_auth):
-    """sing-box 1.14 configuration for All programs mode."""
+def build_config(main_ip, direct_ips, socks_port, socks_auth, strict=True, dns_over_https=False):
+    """sing-box 1.14 configuration for All programs mode.
+
+    main_ip is the Host IP, or the proxy server's addresses (a list) in proxy server mode:
+    the program's own connection to them must stay off the adapter. strict=False turns off
+    strict_route, for programs such as VirtualBox-based emulators (MuMu Player) that lose
+    their network under it; DNS and IPv6 may then leave on Local's own connection.
+    dns_over_https sends lookups as HTTPS (port 443), which HTTP proxies usually allow."""
     user, password = (x.decode() for x in socks_auth)
-    exclude = [f"{main_ip}/32", *(f"{ip}/32" for ip in direct_ips), *LOCAL_NETWORKS]
+    servers = [main_ip] if isinstance(main_ip, str) else list(main_ip)
+    exclude = [*(f"{ip}/32" for ip in servers), *(f"{ip}/32" for ip in direct_ips), *LOCAL_NETWORKS]
+    dns = ({"type": "https", "tag": "host-dns", "server": DNS_SERVER, "detour": "host"} if dns_over_https
+           else {"type": "tcp", "tag": "host-dns", "server": DNS_SERVER, "detour": "host"})
     return {
         "log": {"level": "warn", "timestamp": True},
         "dns": {
-            "servers": [{"type": "tcp", "tag": "host-dns", "server": DNS_SERVER, "detour": "host"}],
+            "servers": [dns],
             "strategy": "ipv4_only",  # The Host carries IPv4 only.
         },
         "inbounds": [{
             "type": "tun",
             "tag": "tun-in",
             "interface_name": ADAPTER,
-            "address": [ADAPTER_ADDRESS],  # No IPv6 address: strict_route makes IPv6 unreachable.
+            # No IPv6 address: with strict_route, IPv6 is unreachable; without it, IPv6 uses
+            # Local's own connection.
+            "address": [ADAPTER_ADDRESS],
             "auto_route": True,
-            "strict_route": True,
+            # On: Windows blocks DNS outside the adapter and IPv6 is unreachable (no leaks).
+            "strict_route": bool(strict),
             # The tunnel to the Host, the Direct IPs and local networks keep their own routes.
             "route_exclude_address": exclude,
         }],
