@@ -226,7 +226,7 @@ $("quit").onclick = () => act(async () => {
   await api("quit"); closed = true; $("status").classList.remove("on"); $("status").textContent = "Closed";
   $("secret").value = ""; $("secretBox").hidden = true; $("pair").value = ""; $("speed").hidden = true;
   document.querySelectorAll("button, input, textarea").forEach(i => i.disabled = true);
-  message("Program closed. You can close this tab.");
+  message("Program closed. You can close this window.");
 });
 refresh(true).catch(e => message(e.message,true));
 // Every second while running (for the speed) or starting; every 3 seconds otherwise.

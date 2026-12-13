@@ -13,13 +13,12 @@ import ssl
 import sys
 import threading
 import time
-import webbrowser
 
 try:
-    from identity import load, save
     from proxy import send
     from routing import socks_stream
     from split_app import SplitProxy
+    from window import AppWindow
 except ImportError as exc:
     if os.name == "nt":
         import ctypes
@@ -229,39 +228,72 @@ def show_error(text):
         print(text, file=sys.stderr)
 
 
+ROLES = {"main": "Host", "end": "Local", "proxy": "Proxy server"}
+ROUTES = {"browser": "Edge & Chrome", "all": "All programs"}
+
+
+def tray_status(proxy, panel):
+    """What the notification-area icon shows: its colour and its tooltip."""
+    if panel.start_task is not None:
+        return "starting", "Starting…"
+    if proxy.listener is None:
+        return "stopped", "Proxy stopped"
+    text = "Running as " + ROLES.get(proxy.role, proxy.role)
+    if proxy.role != "main":
+        text += " · " + ROUTES.get(proxy.mode, proxy.mode)
+    return "running", text
+
+
 def run():
     folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PairedAppProxy" / "settings"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = lock_instance(folder)
-    # The panel link carries its access secret, so it is stored encrypted for this user.
-    link = folder / "web-routes.url.bin"
     if lock is None:
-        for _ in range(25):
-            if link.exists():
-                with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-                    url = load(link)["url"]
-                    if url.startswith("http://127.0.0.1:"):
-                        webbrowser.open(url)
-                        return
-            time.sleep(0.1)
-        raise RuntimeError("Another copy is starting. Open Paired App Proxy again in a moment.")
-    link.unlink(missing_ok=True)
-    (folder / "web-routes.url.txt").unlink(missing_ok=True)  # Plain-text link from older versions.
+        # Already running: the running copy brings its window to the front.
+        if os.name == "nt":
+            from tray import signal_running
+            for _ in range(50):
+                if signal_running():
+                    return
+                time.sleep(0.1)
+        # No tray window to ask (it failed to start): its panel window or tab is still open.
+        raise RuntimeError("Paired App Proxy is already running or still starting. Use its open control panel "
+                           "window, or open the program again in a moment.")
+    # Panel links that older versions stored for a second copy.
+    (folder / "web-routes.url.bin").unlink(missing_ok=True)
+    (folder / "web-routes.url.txt").unlink(missing_ok=True)
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     proxy = SplitProxy(folder)
     # Preselect the role used last time; otherwise guess from the saved Host IP.
     role = proxy.preferences["role"] or detect_role(proxy.main_ip)
     panel = Panel(proxy, loop, role)
+    window = AppWindow(folder.parent / "window")
+    tray = None
+    if os.name == "nt":
+        try:
+            from tray import Tray
+            tray = Tray(lambda: window.show(panel.url), lambda: tray_status(proxy, panel))
+        except Exception:
+            tray = None  # The program still runs, without an icon.
     original = panel.action
+
+    def stop_serving():
+        panel.shutdown()
+        if tray is not None:
+            tray.stop()
 
     async def dispatch(path, data):
         if path == "/api/quit":
             await panel.cancel_start()
             await proxy.shutdown()
-            threading.Thread(target=panel.shutdown, daemon=True).start()
+            threading.Thread(target=stop_serving, daemon=True).start()
             return {"closed": True}
         return await original(path, data)
+
+    async def close_all():
+        await panel.cancel_start()
+        await proxy.shutdown()
 
     panel.action = dispatch
     thread.start()
@@ -273,19 +305,25 @@ def run():
         except (ValueError, OSError, TimeoutError) as exc:
             proxy.last = str(exc)
     try:
-        save(link, {"url": panel.url})
-        if not webbrowser.open(panel.url):
-            if os.name == "nt":
-                os.startfile(panel.url)
-        panel.serve_forever(poll_interval=0.25)
+        if tray is None:
+            window.show(panel.url)
+            panel.serve_forever(poll_interval=0.25)
+        else:
+            server = threading.Thread(target=panel.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
+            server.start()
+            window.show(panel.url)
+            tray.run()  # Until Exit program, in the panel or in the icon's menu.
+            panel.shutdown()
     finally:
+        if tray is not None:
+            tray.close()
         panel.server_close()
-        asyncio.run_coroutine_threadsafe(proxy.shutdown(), loop).result(timeout=15)
+        asyncio.run_coroutine_threadsafe(close_all(), loop).result(timeout=15)
+        time.sleep(0.3)  # Lets the panel show "Program closed" before its window goes.
+        window.close()
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)
-        link.unlink(missing_ok=True)
         lock.close()
-
 
 if __name__ == "__main__":
     try:

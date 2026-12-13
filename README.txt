@@ -26,9 +26,10 @@ over its own connection. You enter both yourself, on Local only.
 3. Choose the Route (see below), paste the pairing code and click Start
    proxy. A previously saved pairing code is picked up automatically.
 4. Leave the Host running. From then on, use Start proxy or Stop proxy on
-   Local. Closing the browser tab leaves the program running. Opening the
-   launcher again returns you to the controls. Exit program stops routing
-   and the local helpers on that PC.
+   Local. Closing the control panel window leaves the program running.
+   Click its icon in the notification area, or open the launcher again, to
+   get the window back. Exit program stops routing and the local helpers
+   on that PC.
 
 The Host must be reachable from Local on TCP 8443. Allow inbound TCP 8443 on
 the Host from Local's PUBLIC IPv4 only: in Windows Defender Firewall with
@@ -40,6 +41,18 @@ loopback interface. Port 1080 is used only by the program itself, with a
 password that changes at every launch. Port 18768 accepts only programs
 running as the same Windows user. Keep both computers awake while using
 the connection.
+
+CONTROL PANEL WINDOW AND TRAY ICON
+
+The control panel opens in its own window (Microsoft Edge in app mode, with
+no tabs or address bar, kept apart from your browser; Chrome if Edge is
+missing). A round icon in the notification area shows the program runs:
+  Green   running (hover for the role and Route)
+  Amber   starting
+  Grey    proxy stopped
+Click the icon to open the window. Right-click it for Open control panel
+and Exit program. If you can't see it, it is under the ^ arrow on the
+taskbar.
 
 ROUTE: CHOOSE ONE ON LOCAL
 

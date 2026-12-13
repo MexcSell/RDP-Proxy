@@ -2,9 +2,10 @@
 
 Paired App Proxy sends traffic from one Windows PC (**Local**) out through
 another Windows PC's Internet connection (**Host**). The two computers are
-linked by a TLS 1.3 tunnel that a one-line pairing code authenticates. The
-browser control panel is titled **Start / Stop Proxy**, and
-`Open-Proxy.cmd` launches the program.
+linked by a TLS 1.3 tunnel that a one-line pairing code authenticates.
+`Open-Proxy.cmd` launches the program. Its control panel, titled
+**Start / Stop Proxy**, opens in a window of its own, and an icon in the
+notification area (the tray) shows that the program is running.
 
 Instead of a Host, Local can also use a SOCKS5 or HTTP proxy server, such as
 one from a proxy provider (**Proxy server** in the panel). See
@@ -198,15 +199,42 @@ To use a proxy server instead of a Host, choose **Proxy server**, enter its
 type, address, port, user name and password under **Edit proxy**, click
 **Save proxy**, choose the **Route** and click **Start proxy**.
 
-Closing the browser tab leaves the program running. Opening `Open-Proxy.cmd`
-again brings back the control panel. **Exit program** stops the proxy and
-restores Local's network settings.
-
 For curl and other command-line tools in **Edge & Chrome** mode, click
 **Open routed terminal** on Local. The Command Prompt it opens has
 `http_proxy`, `https_proxy` and `no_proxy` already set. `no_proxy` lists only
 loopback addresses. Requests to Direct IPs go to the local helper, which sends
 them out directly. In **All programs** mode every terminal is already routed.
+
+### Control panel window and tray icon
+
+The control panel opens in its own window, without tabs or an address bar.
+Windows has no built-in way for the bundled Python to show HTML, so the window
+is Microsoft Edge in app mode, with its own profile, kept apart from your
+browser. If Edge is missing, Chrome is used. Without either, the panel opens
+in the default browser as before.
+
+While the program runs, a round icon sits in the notification area:
+
+| Icon colour | Meaning |
+|---|---|
+| Green | Running. The tooltip names the role and Route, e.g. *Running as Local · All programs* |
+| Amber | Starting |
+| Grey | Proxy stopped (the program and its local helpers still run) |
+
+* Click the icon (or choose **Open control panel** from its right-click menu)
+  to open the window or bring it to the front.
+* Closing the window leaves the program running in the notification area.
+  Running `Open-Proxy.cmd` again also brings the window back.
+* **Exit program**, in the panel or in the icon's right-click menu, stops the
+  proxy, restores Local's network settings, removes the icon and closes the
+  window.
+
+If Windows hides new icons, it is under the **^** arrow on the taskbar.
+Drag it onto the taskbar to keep it visible.
+
+If the icon can't be created, the program runs without it. Closing the
+window then leaves no way back into the panel: running `Open-Proxy.cmd` again
+only reports that the program is already running.
 
 ## Configuration
 
@@ -237,7 +265,13 @@ Each PC keeps its state in `%LOCALAPPDATA%\PairedAppProxy\settings\`:
 | `preferences.json` | The last role, Route and Strict routing choice (not secret, plain JSON) |
 | `split-routes-backup.json` | The Windows proxy settings from before Start. It is used to restore them after Stop or a crash. |
 | `web-routes.lock` | Single-instance lock |
-| `web-routes.url.bin` | The control panel URL and its secret, DPAPI-encrypted, while the program runs. An older plain `web-routes.url.txt` is deleted at startup. |
+
+`web-routes.url.bin` and `web-routes.url.txt`, which older versions used to
+hand the panel link to a second copy, are deleted at startup.
+
+The control panel window keeps its Edge (or Chrome) profile in
+`%LOCALAPPDATA%\PairedAppProxy\window\`. It holds no settings of this
+program, and you can delete it while the program is closed.
 
 Deleting `main.bin` gives the Host a new identity, and Local then needs a new
 pairing code. **All programs** mode writes no settings files: its
@@ -289,7 +323,16 @@ afterwards.
   saved.
 * **Control panel.** The panel listens on `127.0.0.1` at a random port.
   Requests must carry a per-launch secret, the correct `Host` and `Origin`
-  headers, and they are served with a strict Content Security Policy.
+  headers, and they are served with a strict Content Security Policy. The
+  panel window gets the link with the secret on its command line, which
+  programs running as the same user can read. The program itself no longer
+  writes the link to disk, but the window's Edge profile may keep it in its
+  history. The secret changes at every launch, so a stored link is useless
+  once the program exits. A second copy finds the running one through its
+  hidden tray window and asks it to show the panel.
+* **Window left over after a crash.** If the program ended unexpectedly, the
+  next launch closes the old panel window, which still shows the dead link,
+  and opens a new one.
 * **Saved files.** Every file that holds an address or a secret is encrypted
   with DPAPI for the current Windows user. This protects the files against
   other users, copied profiles and offline access to the disk. It doesn't
@@ -308,6 +351,8 @@ Open-Proxy.cmd                Launcher: runs runtime\pythonw.exe -I runtime\app.
 README.txt                    End-user setup guide
 runtime\
   app.py                      Entry point, single instance, control panel HTTP API, exit-IP check
+  window.py                   Control panel window: Edge or Chrome app mode, own profile, bring to front
+  tray.py                     Notification-area icon and its menu (Win32 through ctypes)
   split_app.py                SplitProxy: address settings, Route, Windows proxy switching, routed terminal
   proxy.py                    Host/Local/Proxy server roles, SOCKS5 server, tunnel protocol, warm pool, TCP and UDP relay
   upstream.py                 Proxy server mode: SOCKS5 and HTTP proxy client (login, CONNECT, UDP ASSOCIATE)
@@ -422,7 +467,8 @@ python.exe -m unittest test_address_settings test_panel_cancel test_local_access
 Not covered by automated tests: the WinINet switching, DPAPI encryption, the
 Windows same-user lookup, the UAC prompt, `tun_helper.py`, the Windows device
 listing in `adapters.py`, sing-box itself,
-the sing-box download from GitHub through a real Host, and the launcher.
+the sing-box download from GitHub through a real Host, the launcher, the
+control panel window (`window.py`) and the tray icon (`tray.py`).
 
 ## Known limitations
 

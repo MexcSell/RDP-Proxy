@@ -61,6 +61,23 @@ programs' *hidden* Wintun adapters (they can't be protected).
 
 ### Added
 
+* **Control panel window and tray icon.** The panel opens in its own window
+  (Edge app mode with a separate profile in
+  `%LOCALAPPDATA%\PairedAppProxy\window\`; Chrome if Edge is missing; the
+  default browser if neither is found) instead of a browser tab. A
+  notification-area icon shows the program runs: green running, amber
+  starting, grey stopped, with the role and Route in its tooltip. Clicking
+  it opens the window; its menu has **Open control panel** and **Exit
+  program**. Closing the window leaves the program in the notification
+  area. Exit program, in either place, also removes the icon and closes the
+  window. New files: `runtime/window.py`, `runtime/tray.py`.
+* A second copy now asks the running one to show its window instead of
+  opening the stored panel link, so the program no longer writes the link
+  and its secret (`web-routes.url.bin`). The old files are deleted at
+  startup. The window's Edge profile may still keep the link in its history;
+  the secret changes at every launch.
+* A panel window left over from a run that ended unexpectedly is closed at the
+  next launch and replaced, so it doesn't show a dead link.
 * **Proxy server** as a third choice under *This computer*: Local's traffic
   goes to a SOCKS5 or HTTP proxy (type, address or name, port, user name,
   password) instead of a Host, with its own Direct IP list, both Routes,
@@ -136,6 +153,11 @@ Tested on Linux with Python 3.12, not with the bundled Windows runtime:
 The sing-box download was run once against the real GitHub release (the
 pinned hashes match); its route through Local's HTTP proxy and the Host was
 tested with a stand-in proxy.
+
+The control panel window and tray icon were not run either: they use only
+Windows (Edge and the Win32 notification-area API). On Linux, the existing
+tests still pass, the start and Exit program flow was run once with the
+browser stubbed, and the icon's shape was checked as pixels.
 
 Not run: a real SOCKS5 or HTTP proxy server, and anything on Windows, in
 particular the UAC prompt, `tun_helper.py` (including ending sing-box
