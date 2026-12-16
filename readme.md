@@ -24,15 +24,16 @@ program works, how it is configured, and how to develop it.
 ```
 LOCAL PC                                                        HOST PC
 ────────                                                        ───────
-HTTP (Windows PAC) or SOCKS5 (explicit HTTP proxy)
-  │
-  ▼
+HTTP (Windows PAC)                    All programs (WinDivert router, admin)
+  │                                      │
+  ▼                                      ▼
 HTTP proxy + PAC 127.0.0.1:18768      SOCKS5 127.0.0.1:1080
   └──────────────┬───────────────────────┘
           Local connection policy
                  │  warm, verified connections; TLS 1.3, pinned certificate
-                 └─────────────── TCP 8443 ─────────────►  listener 0.0.0.0:8443
-                                                                   │
+                 ├─────────────── TCP 8443 ─────────────►  listener 0.0.0.0:8443
+                 │  app UDP: AES-256-GCM datagrams                 │
+                 └─────────────── UDP 8443 ─────────────►  (same port number)
                                                                    ▼
                                                        public IPv4 Internet
                                        (source = the Host address the tunnel arrived on)
@@ -53,9 +54,21 @@ HTTP proxy + PAC 127.0.0.1:18768      SOCKS5 127.0.0.1:1080
   * **HTTP**: **Start** points the current user's Windows (WinINet)
     LAN proxy setting at `http://127.0.0.1:18768/windows.pac`. **Stop**
     restores the previous setting.
-  * **SOCKS5** uses the same HTTP listener without installing a Windows
-    proxy script. Set each app's HTTP and HTTPS proxy to `127.0.0.1:18768`
-    or launch tools from **Open routed terminal**.
+  * **All programs** (labelled SOCKS5 in older versions) needs
+    administrator rights. The packet router that Proxy server uses
+    (Packet routing with WinDivert, or Virtual Ethernet) captures new public
+    IPv4 TCP and UDP connections of every program and hands them to the
+    SOCKS5 listener, which sends them to the Host. The Host IP, LAN
+    addresses and Direct IPs stay outside capture, and DNS goes over HTTPS
+    through the Host. Apps can still use the SOCKS5 listener directly with
+    **Show SOCKS5 login**.
+  * **SOCKS5 · per app** needs no administrator rights and changes nothing
+    system-wide. It only starts the listeners. Set each app's SOCKS5 proxy to
+    `127.0.0.1:1080` with the **Show SOCKS5 login** credentials (they change
+    at each Start). Apps that only accept an HTTP proxy can use
+    `127.0.0.1:18768`, as **Open routed terminal** does. The traffic filters
+    apply. Proxy server doesn't offer this choice and refuses it (mode
+    `apps`).
 * **Speed**: while running, the panel shows ↓ download and ↑ upload speed
   through the tunnel (see [Speed](#speed)).
 * While Local is stopped, the HTTP helper normally sends traffic directly.
@@ -257,6 +270,8 @@ For a paired Host and Local, also check both requirements below.
 * Local must be able to reach the Host on TCP 8443. Allow this port inbound
   on the Host, preferably only from Local's public IPv4 address, and forward
   it if a router is in front of the Host.
+* Optional, for faster UDP (games, voice calls): allow and forward **UDP
+  8443** the same way. Without it, UDP travels inside the TCP tunnel.
 * Both computers need to stay awake while the connection is in use.
 
 ## Quick start
@@ -323,8 +338,8 @@ You supply the server addresses. The Host needs none. On Local,
 |---|---|---|
 | Host IP | None, required on Local | Control panel → **Edit addresses** |
 | Direct IP | None, optional | Control panel → **Edit addresses** (one per line) |
-| Local route | HTTP | Control panel, remembered per PC |
-| Windows routing | Packet routing (WinDivert) | **Proxy server** → **All programs** → **Windows routing** |
+| Local route | HTTP | Control panel (**HTTP**, **All programs** or **SOCKS5 · per app**), remembered per PC |
+| Windows routing | Packet routing (WinDivert) | **All programs** (Local or Proxy server) → **Windows routing** |
 | Proxy protocol, address, port, user name, password, Direct IP | None | Control panel → **Proxy server** → **Edit proxy** |
 | Tunnel port | `8443` | `MAIN_PORT` in `runtime/proxy.py` |
 | Local SOCKS5 port | `127.0.0.1:1080` | `LOCAL_PORT` in `runtime/proxy.py` |
@@ -363,6 +378,10 @@ pairing code.
 * **Tunnel.** TLS 1.3 only. Local checks the certificate fingerprint before it
   sends the token or any destination; warm connections are checked before
   they enter the pool. The Host compares the token in constant time.
+* **UDP datagram path.** Each association gets its own random 256-bit
+  AES-GCM key and session ID over the authenticated TLS connection.
+  Packets without a valid tag and repeated counters are dropped. The Host
+  answers only authenticated probes, so it can't be used to reflect traffic.
 * **Destinations.** The Host resolves hostnames once, keeps only global
   unicast IPv4 addresses that are not its own, and connects to exactly those
   addresses. The same check applies to every UDP datagram. A UDP association
@@ -456,6 +475,25 @@ replies `Y` (accepted) or `N` (wrong token).
   datagram. A zero-length frame ends the association. A Host older than this
   version closes the connection instead of answering, and Local reports
   "Update the Host".
+* Opcode `V` opens the same UDP association with a **datagram path**. After
+  `Y` the Host sends `1` + an 8-byte session ID + a fresh 32-byte key, or
+  `0` when it can't open its UDP port. The Host's UDP port has the TCP
+  listener's port number and is bound to the address the tunnel arrived on.
+  Each UDP packet is: session ID, 8-byte counter, then AES-256-GCM over a
+  kind byte (probe, answer, data) and the same address + datagram as a `U`
+  frame. The nonce is a 4-byte direction plus the counter. The session ID is
+  the associated data. Receivers drop packets that fail authentication or
+  repeat a counter (1024-packet window).
+
+  Local probes at once and every 10 s. It sends data by UDP after the Host
+  answers and returns to the `U` frames if answers stop for 35 s. The Host
+  replies by UDP while Local's latest datagram arrived by UDP. The Host
+  answers probes only from holders of the key, so it can't be used to
+  reflect traffic. The TCP connection still bounds the association, and
+  closing it ends both paths. A sealed packet is at most 1,400 bytes, so it
+  is never IP-fragmented. Datagrams with more than 1,360 bytes of
+  application data use the frames instead. A Host without `V` closes the connection. Local then uses `U`
+  for 5 minutes before trying `V` again.
 
 ## Development and tests
 
@@ -475,7 +513,7 @@ Python tests (Python 3.12 or later, with `h11` 0.16 and `cryptography`
 installed). Run them from the `runtime` folder:
 
 ```
-python -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server
+python -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server test_routing_choice
 ```
 
 * `test_proxy_server` runs Local against a fake SOCKS5 proxy and a fake HTTP
@@ -487,7 +525,16 @@ python -m unittest test_address_settings test_panel_cancel test_local_access tes
 * `test_local_access` runs a real Host and Local on loopback: the SOCKS5
   password, the same-user check, pipelined and optimistic tunnels, the warm
   pool, UDP round trips and filtering, the byte counts behind the speed
-  display, and the message for an older Host.
+  display, and the message for an older Host. It also covers the UDP datagram
+  path: switching to UDP after the Host answers, fallback to the TCP frames
+  without a Host UDP port, with UDP blocked, or with a Host from before
+  `V`. It checks rejection of tampered, replayed, reflected and wrong-key
+  packets.
+* `test_routing_choice` checks the panel's start requests. These include
+  Local's All programs route through the packet router with the Host IP
+  excluded, TCP only, and the filter rule. They also check Local's per-app
+  SOCKS5 route, which starts no router and leaves the Windows proxy alone,
+  and that Proxy server refuses it.
   When run as root on Linux with `setpriv` available, it also connects as user
   `nobody` to check that another user is refused.
 * `test_tun` checks the sing-box configuration and the helper protocol with a
@@ -506,7 +553,7 @@ bundled Windows runtime. It is untested:
 
 ```
 cd runtime
-python.exe -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server
+python.exe -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server test_routing_choice
 ```
 
 Not covered by automated tests: the WinINet switching, DPAPI encryption, the
@@ -524,8 +571,11 @@ control panel window (`window.py`) and the tray icon (`tray.py`).
   `ws://`) are refused in HTTP mode. `https://` and `wss://` work.
 * On Local, Direct-IP rules match only the literal IP. A hostname that
   resolves to that IP is routed through the Host.
-* In paired mode, UDP travels inside the Host's TCP tunnel. Packet loss
-  can delay games, voice calls and DNS queries.
+* In paired mode, UDP uses the Host's UDP port 8443 only when it is allowed
+  and forwarded. Otherwise, and for the first datagrams of each
+  association before the Host answers, UDP travels inside the TCP tunnel,
+  where packet loss delays games and voice calls. So do datagrams with more
+  than 1,360 bytes of data, which would otherwise be IP-fragmented.
 * Relayed TCP connections have no idle timeout. UDP associations close after
   5 minutes without datagrams.
 * The tunnel port (8443) can only be changed in code.

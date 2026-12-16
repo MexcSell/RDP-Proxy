@@ -80,6 +80,49 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   assert.equal(nodes.speed.hidden,true);
   assert.equal(nodes.legacyRoute.hidden,false);
   assert.equal(nodes.start.disabled,true);
+  // Local with the packet router: the second Route is All programs through the Host, with
+  // the routing and traffic choices. A saved HTTP proxy server must not limit it to TCP.
+  Object.assign(state,{running:false, starting:false, role:'end', preferred:'end', packet_system:true,
+    backend_options:true, main_ip:'192.0.2.1', main:'192.0.2.1:8443', direct_ips:[], port:8443, mode:'manual',
+    proxy_server:{kind:'http', host:'proxy.example.com', port:3128, user:'', password_saved:false, direct_ips:[]}});
+  radios.role.value='end'; radios.mode.value='manual';
+  await vm.runInContext('editing=false; refresh()',context);
+  assert.equal(nodes.manualLabel.textContent,'All programs');
+  assert.match(nodes.manualHint.textContent,/through the Host/);
+  assert.equal(nodes.systemRoute.hidden,false);
+  assert.equal(nodes.systemVia.textContent,'the Host');
+  assert.equal(nodes.backendBox.hidden,false);
+  assert.equal(nodes.transportBox.hidden,false);
+  assert.equal(nodes.transport.disabled,false);
+  assert.match(nodes.transportHelp.textContent,/UDP port 8443/);
+  assert.equal(nodes.terminal.hidden,true);
+  radios.mode.value='browser';
+  vm.runInContext('render()',context);
+  assert.equal(nodes.systemRoute.hidden,true);
+  assert.equal(nodes.transportBox.hidden,true);
+  // Per-app SOCKS5 sits next to All programs on Local and needs no administrator rights.
+  assert.equal(nodes.appsChoice.hidden,false);
+  radios.mode.value='apps';
+  vm.runInContext('render()',context);
+  assert.equal(radios.mode.value,'apps');
+  assert.equal(nodes.systemRoute.hidden,true);
+  assert.equal(nodes.backendBox.hidden,true);
+  assert.equal(nodes.transportBox.hidden,true);
+  assert.equal(nodes.start.disabled,false);
+  // Proxy server doesn't offer it: the choice hides and falls back to Browsers.
+  radios.role.value='proxy';
+  vm.runInContext('render()',context);
+  assert.equal(nodes.appsChoice.hidden,true);
+  assert.equal(radios.mode.value,'browser');
+  // An older program without the router: Local's SOCKS5 is per app already.
+  radios.role.value='end'; radios.mode.value='apps'; state.packet_system=false;
+  vm.runInContext('render()',context);
+  assert.equal(nodes.appsChoice.hidden,true);
+  assert.equal(radios.mode.value,'manual');
+  state.packet_system=true;
+  Object.assign(state,{main_ip:'', main:'', direct_ips:[]});
+  delete state.backend_options; delete state.port;
+  radios.mode.value='manual';
   // Proxy server role: Start waits for a saved proxy, and the editor opens once.
   Object.assign(state,{running:false, starting:false, role:'', preferred:'proxy', packet_system:true, proxy_server:null, mode:'manual'});
   delete state.progress;

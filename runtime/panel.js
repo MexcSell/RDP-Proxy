@@ -47,6 +47,11 @@ function render() {
   const running = current.running;
   const connecting = starting || Boolean(current.starting);
   const isMain = role() === "main", isProxy = role() === "proxy", isLocal = role() === "end";
+  // Local's per-app SOCKS5 route sits next to All programs. Proxy server and older
+  // programs don't offer it: fall back to a route that needs no administrator rights.
+  const appsRoute = isLocal && Boolean(current.packet_system);
+  $("appsChoice").hidden = !appsRoute;
+  if (!appsRoute && mode() === "apps") pick("mode", current.packet_system ? "browser" : "manual");
   // Older programs serving this panel know nothing of proxy servers.
   const hasProxy = "proxy_server" in current, server = current.proxy_server;
   const needsProxy = isProxy && hasProxy && !server;
@@ -59,22 +64,27 @@ function render() {
   const automatic = server?.kind === "http_auto";
   const forced = isProxy && current.packet_system && (automatic || server?.kind === "socks5");
   $("systemTitle").textContent = "All programs";
-  const system = isProxy && current.packet_system && server && !proxyEditing && (forced || mode() === "manual");
+  // Local's second Route uses the same Windows router as Proxy server, towards the Host.
+  const system = Boolean(current.packet_system) && (isProxy
+    ? Boolean(server) && !proxyEditing && (forced || mode() === "manual")
+    : isLocal && mode() === "manual");
+  const routed = (isProxy || isLocal) && current.packet_system;
   $("browserLabel").textContent = isProxy ? "Browsers" : "HTTP";
-  $("manualLabel").textContent = isProxy && current.packet_system ? "All programs" : "SOCKS5";
-  $("manualHint").textContent = isProxy && current.packet_system
-    ? "New public IPv4 connections" : "Use Show SOCKS5 login to configure each app";
+  $("manualLabel").textContent = routed ? "All programs" : "SOCKS5";
+  $("manualHint").textContent = !routed ? "Use Show SOCKS5 login to configure each app"
+    : isLocal ? "New public IPv4 connections go through the Host" : "New public IPv4 connections";
   const stale = isProxy && !current.packet_system && (mode() === "manual" || server?.kind === "socks5");
   const legacy = stale || (!current.packet_system && current.mode === "all");
   $("modes").hidden = !!forced || (isProxy && (proxyEditing || !server));
   $("systemRoute").hidden = !system;
+  $("systemVia").textContent = isLocal ? "the Host" : "the proxy";
   $("backendBox").hidden = !system || !current.backend_options;
   $("backend").disabled = busy || running || connecting || $("backendBox").hidden;
   $("backendHelp").textContent = $("backend").value === "ethernet"
     ? "Uses the dedicated TAP adapter for traffic Windows sends to it. WinDivert handles other eligible connections. First use installs the adapter if needed. Stop and Exit keep it installed."
     : "WinDivert handles eligible connections without a virtual adapter.";
   $("transportBox").hidden = !system;
-  const httpOnly = automatic || server?.kind === "http";
+  const httpOnly = isProxy && (automatic || server?.kind === "http");
   const tcp = $("tcp").value, udp = $("udp").value;
   const protocol = tcp === "proxy" && udp === "proxy" ? "both"
     : tcp === "proxy" && udp === "block" ? "tcp"
@@ -87,6 +97,7 @@ function render() {
     ? "Your saved HTTP server supports TCP only. Edit proxy and select a SOCKS5 server to enable UDP."
     : protocol === "udp" ? "Blocks application TCP, including HTTPS and Check exit IP. DNS and SOCKS5 control still use TCP."
     : protocol === "tcp" ? "Blocks application UDP. DNS still works through the proxy."
+    : isLocal ? "UDP goes to the Host over UDP port " + (current.port || 8443) + " when it is open, otherwise inside the TCP tunnel."
     : "UDP requires support from the SOCKS5 server.";
   $("status").textContent = connecting ? "Connecting..." : running ? "Running" : "Stopped";
   $("status").classList.toggle("on", running && !connecting);
@@ -176,7 +187,7 @@ async function refresh(first = false) {
   }
   // While stopped, keep an unsubmitted choice across status polls and server edits.
   if (state.backend_options && !starting && !state.starting) {
-    if (state.running && state.role === "proxy" && state.mode === "all") backendDirty = false;
+    if (state.running && (state.role === "proxy" || state.role === "end") && state.mode === "all") backendDirty = false;
     if (!backendDirty) $("backend").value = state.backend === "ethernet" ? "ethernet" : "packet";
   }
   measure(state);
@@ -370,7 +381,7 @@ $("start").onclick = () => act(async () => {
   starting = true; render();
   let result = {};
   try {
-  if (trafficDirty && role() === "proxy" && !$("transportBox").hidden) {
+  if (trafficDirty && role() !== "main" && !$("transportBox").hidden) {
     const data = Object.fromEntries(trafficKeys.map(name => [name, $(name).value]));
     current = await api("traffic", data);
     trafficDirty = false;
@@ -385,7 +396,7 @@ $("start").onclick = () => act(async () => {
   result = await api("start", request);
   } finally { starting = false; }
   $("pair").value = ""; lastError = "";
-  message((role() === "main" ? "Ready. Share the pairing code with Local." : result.mode === "all" ? "Routing new eligible public IPv4 connections through the proxy." : mode() === "manual"
+  message((role() === "main" ? "Ready. Share the pairing code with Local." : result.mode === "all" ? "Routing new eligible public IPv4 connections through " + (role() === "end" ? "the Host." : "the proxy.") : mode() === "manual" || mode() === "apps"
     ? "SOCKS5 proxy is running."
     : "Windows routing is on. Open a new page in a browser that uses the Windows proxy.") + (result.note ? " " + result.note : ""));
 });

@@ -10,6 +10,9 @@ import ssl
 import struct
 import time
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 from identity import TLS_NAME, load, make_code, parse_code, save, server_context, server_identity
 from upstream import ProxyRefused, UpstreamUdp, address, SETUP_BUDGET
 from windows_egress import open_upstream, udp_endpoint, AstrillUnavailable
@@ -39,6 +42,10 @@ class Refused(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+class HostTooOld(ValueError):
+    """The Host closed the connection instead of answering an operation it doesn't know."""
 
 
 async def send(writer, data):
@@ -175,6 +182,173 @@ UDP_QUEUE = 512         # datagrams waiting for the tunnel; more are dropped, as
 UDP_BUFFER = 1 << 20    # bytes queued towards the tunnel before datagrams are dropped
 UDP_PEERS = 512         # remote endpoints a Host association accepts replies from
 
+# The datagram path ("V" operation) carries the same association, but its datagrams travel
+# between Local and the Host as UDP packets on the tunnel port instead of inside the TCP
+# tunnel, so a lost packet delays only itself, as on a VPN's UDP mode. The TLS connection
+# hands Local a fresh 256-bit key and session id, and still bounds the association.
+# Each packet: session id (8) | counter (8) | AES-256-GCM(kind (1) + SOCKS5 UDP address +
+# data) + tag (16). Each direction has its own nonces, and the receiver drops replays.
+# Until a probe is answered, and for a datagram too big for one UDP packet, the TCP frames
+# are used instead.
+PROBE, ACK, DATA = 0, 1, 2
+SEAL = 8 + 8 + 1 + 16           # bytes the datagram path adds to an association payload
+# Largest sealed packet. Bigger ones would be split into IP fragments, which NAT routers and
+# firewalls often drop; those datagrams use the TCP frames instead. Games, calls and QUIC fit.
+UDP_PACKET = 1400
+REPLAY_WINDOW = 1024            # late packets accepted, as long as each arrives only once
+UDP_SOCKET_BUFFER = 4 << 20     # roomy socket buffers absorb bursts instead of dropping them
+KEEPALIVE = 10.0                # Local probes this often, which also keeps NAT mappings open
+PATH_LOST = 35.0                # no answer for this long: back to the TCP frames
+OLD_HOST_RETRY = 300.0          # after a Host without the datagram path, use "U" this long
+
+
+def tune(transport):
+    sock = transport.get_extra_info("socket")
+    for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        with contextlib.suppress(OSError, AttributeError):
+            sock.setsockopt(socket.SOL_SOCKET, option, UDP_SOCKET_BUFFER)
+
+
+class Sealer:
+    """AES-256-GCM for one association's datagrams. direction: 0 on Local, 1 on the Host."""
+    def __init__(self, key, sid, direction):
+        self.aead, self.sid = AESGCM(key), sid
+        self.mine, self.theirs = struct.pack("!I", direction), struct.pack("!I", 1 - direction)
+        self.counter = self.top = self.seen = 0
+
+    def seal(self, kind, payload):
+        self.counter += 1
+        counter = self.counter.to_bytes(8, "big")
+        return self.sid + counter + self.aead.encrypt(self.mine + counter, bytes((kind,)) + payload, self.sid)
+
+    def open(self, packet):
+        """(kind, payload) of an authentic packet not seen before, otherwise None."""
+        if len(packet) < SEAL or packet[:8] != self.sid:
+            return None
+        n = int.from_bytes(packet[8:16], "big")
+        if n == 0 or (n <= self.top and (self.top - n >= REPLAY_WINDOW or self.seen >> (self.top - n) & 1)):
+            return None
+        try:
+            plain = self.aead.decrypt(self.theirs + packet[8:16], packet[16:], self.sid)
+        except InvalidTag:
+            return None
+        if n > self.top:
+            shift = n - self.top
+            self.seen = (self.seen << shift | 1) & ((1 << REPLAY_WINDOW) - 1) if shift < REPLAY_WINDOW else 1
+            self.top = n
+        else:
+            self.seen |= 1 << (self.top - n)
+        return plain[0], plain[1:]
+
+
+class HostPort(asyncio.DatagramProtocol):
+    """The Host's UDP tunnel port on one of its addresses, shared by the associations whose
+    TLS connection arrived on that address."""
+    def __init__(self, channels):
+        self.channels, self.transport = channels, None
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        channel = self.channels.get(data[:8])
+        if channel is not None:
+            channel.received(data, addr)
+
+    def error_received(self, exc):
+        pass  # An ICMP error about one Local must not close the shared port.
+
+
+class HostChannel:
+    """The Host's end of one association's datagram path."""
+    def __init__(self, port, key, sid):
+        self.port, self.sealer = port, Sealer(key, sid, 1)
+        self.peer = None        # Local's address as last seen; a NAT may change it
+        self.active = False     # Local's latest datagram came by UDP: answer the same way
+        self.deliver = None
+
+    def received(self, packet, addr):
+        opened = self.sealer.open(packet)
+        if opened is None:
+            return
+        kind, payload = opened
+        self.peer = addr
+        if kind == PROBE and self.deliver is not None:  # answer once the relay is ready
+            self.port.transport.sendto(self.sealer.seal(ACK, payload[:16]), addr)
+        elif kind == DATA and self.deliver is not None:
+            self.active = True
+            self.deliver(payload)
+
+    def send(self, payload):
+        """Send one datagram to Local by UDP; False when it has to use the TCP frames."""
+        if (not self.active or self.peer is None or len(payload) + SEAL > UDP_PACKET
+                or self.port.transport.is_closing()):
+            return False
+        self.port.transport.sendto(self.sealer.seal(DATA, payload), self.peer)
+        return True
+
+
+class LocalChannel(asyncio.DatagramProtocol):
+    """Local's end of one association's datagram path."""
+    def __init__(self, key, sid, host):
+        self.sealer, self.host = Sealer(key, sid, 0), host
+        self.transport = self.deliver = None
+        self.ready = asyncio.Event()    # the Host answers: datagrams may use UDP
+        self.answered = 0.0
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        opened = self.sealer.open(data)
+        if opened is None:
+            return
+        kind, payload = opened
+        self.answered = time.monotonic()
+        if kind == ACK:
+            self.ready.set()
+        elif kind == DATA and self.deliver is not None:
+            self.deliver(payload)
+
+    def error_received(self, exc):
+        pass  # For example ICMP port unreachable while UDP is blocked: keep probing.
+
+    def send(self, payload):
+        """Send one datagram to the Host by UDP; False when it has to use the TCP frames."""
+        if not self.ready.is_set() or len(payload) + SEAL > UDP_PACKET or self.transport.is_closing():
+            return False
+        self.transport.sendto(self.sealer.seal(DATA, payload), self.host)
+        return True
+
+    async def keep(self):
+        """Probe until the Host answers, then keep the path and any NAT mapping alive.
+        When the answers stop, datagrams go back to the TCP frames until they resume."""
+        delay = 0.1
+        while True:
+            self.transport.sendto(self.sealer.seal(PROBE, b""), self.host)
+            await asyncio.sleep(delay)
+            if self.ready.is_set():
+                if time.monotonic() - self.answered > PATH_LOST:
+                    self.ready.clear()
+                    delay = 0.5
+                else:
+                    delay = KEEPALIVE
+            else:
+                delay = min(delay * 2, KEEPALIVE)
+
+    async def check(self, seconds):
+        """True when the Host answers a probe within seconds."""
+        task = asyncio.create_task(self.keep())
+        try:
+            async with asyncio.timeout(seconds):
+                await self.ready.wait()
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
 
 class Meter:
     """Bytes this PC received (down) and sent (up) through the tunnel. The panel turns
@@ -268,42 +442,46 @@ async def relay_udp_direct(local):
 
 class HostUdp(asyncio.DatagramProtocol):
     """The Host's Internet-side UDP socket for one association."""
-    def __init__(self, writer, peers, meter):
-        self.writer, self.peers, self.meter = writer, peers, meter
+    def __init__(self, reply, peers):
+        self.reply, self.peers = reply, peers
 
     def datagram_received(self, data, addr):
         # Like a port-restricted NAT: only endpoints this association sent to may answer.
         if (addr[0], addr[1]) not in self.peers or len(data) > 0xFFFF - 7:
             return
-        if self.writer.transport.get_write_buffer_size() > UDP_BUFFER:
-            return  # The tunnel is backed up: drop, as a congested network would.
-        payload = b"\x01" + socket.inet_aton(addr[0]) + struct.pack("!H", addr[1]) + data
-        self.writer.write(struct.pack("!H", len(payload)) + payload)
-        self.meter.up += len(payload)
+        self.reply(b"\x01" + socket.inet_aton(addr[0]) + struct.pack("!H", addr[1]) + data)
 
 
-async def relay_udp_local(control, udp, tls_r, tls_w, meter=None):
-    """Carry one association until the SOCKS client closes its TCP connection."""
+async def relay_udp_local(control, udp, tls_r, tls_w, meter=None, channel=None):
+    """Carry one association until the SOCKS client closes its TCP connection. With a
+    datagram path (channel), datagrams use UDP to the Host whenever the Host answers."""
     meter = meter or Meter()
+
+    def deliver(payload):
+        meter.down += len(payload)
+        if udp.peer is not None:
+            udp.transport.sendto(b"\0\0\0" + payload, udp.peer)
 
     async def up():
         while True:
             payload = await udp.queue.get()
-            await send(tls_w, struct.pack("!H", len(payload)) + payload)
+            if channel is None or not channel.send(payload):
+                await send(tls_w, struct.pack("!H", len(payload)) + payload)
             meter.up += len(payload)
 
     async def down():
         while n := int.from_bytes(await tls_r.readexactly(2), "big"):
-            payload = await tls_r.readexactly(n)
-            meter.down += n
-            if udp.peer is not None:
-                udp.transport.sendto(b"\0\0\0" + payload, udp.peer)
+            deliver(await tls_r.readexactly(n))
 
     async def hold():
         while await control.read(4096):
             pass
 
-    tasks = [asyncio.create_task(f()) for f in (up, down, hold)]
+    jobs = [up, down, hold]
+    if channel is not None:
+        channel.deliver = deliver
+        jobs.append(channel.keep)
+    tasks = [asyncio.create_task(f()) for f in jobs]
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         with contextlib.suppress(OSError, RuntimeError):
@@ -314,53 +492,107 @@ async def relay_udp_local(control, udp, tls_r, tls_w, meter=None):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def relay_udp_host(reader, writer, source, meter=None):
+async def relay_udp_host(reader, writer, source, meter=None, channel=None):
+    """Carry one association on the Host. Datagrams from Local arrive in the TCP frames or,
+    with a datagram path (channel), by UDP; answers go back the way Local last sent."""
     meter = meter or Meter()
     loop = asyncio.get_running_loop()
     peers = collections.OrderedDict()
+    names, waiting, lookups = {}, {}, set()
+    last = loop.time()
+
+    def reply(payload):
+        if channel is None or not channel.send(payload):
+            if writer.transport.get_write_buffer_size() > UDP_BUFFER:
+                return  # The tunnel is backed up: drop, as a congested network would.
+            writer.write(struct.pack("!H", len(payload)) + payload)
+        meter.up += len(payload)
+
     transport, _ = await loop.create_datagram_endpoint(
-        lambda: HostUdp(writer, peers, meter), local_addr=(source, 0), family=socket.AF_INET)
-    names = {}
-    try:
-        while True:
-            async with asyncio.timeout(UDP_IDLE):
-                n = int.from_bytes(await reader.readexactly(2), "big")
-                if not n:
+        lambda: HostUdp(reply, peers), local_addr=(source, 0), family=socket.AF_INET)
+
+    async def lookup(host):
+        try:
+            async with asyncio.timeout(5):
+                infos = await loop.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_DGRAM)
+            if len(names) > 256:
+                names.clear()
+            names[host] = infos[0][4][0]
+        except (OSError, TimeoutError, IndexError):
+            pass
+        for payload in waiting.pop(host, ()):
+            if host in names:
+                forward(payload)
+
+    def forward(payload):
+        nonlocal last
+        last = loop.time()
+        try:
+            if payload[0] == 1:
+                ip, rest = socket.inet_ntop(socket.AF_INET, payload[1:5]), payload[5:]
+            elif payload[0] == 3:
+                size = payload[1]
+                host = full_hostname(payload[2:2 + size].decode("ascii"))
+                rest = payload[2 + size:]
+                if host is None:
                     return
-                payload = await reader.readexactly(n)
-            meter.down += n
-            try:
-                if payload[0] == 1:
-                    ip, rest = socket.inet_ntop(socket.AF_INET, payload[1:5]), payload[5:]
-                elif payload[0] == 3:
-                    size = payload[1]
-                    host = full_hostname(payload[2:2 + size].decode("ascii"))
-                    rest = payload[2 + size:]
-                    if host is None:
-                        continue
-                    if host not in names:
-                        if len(names) > 256:
-                            names.clear()
-                        infos = await loop.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_DGRAM)
-                        names[host] = infos[0][4][0]
-                    ip = names[host]
-                else:
-                    continue
-                port, data = int.from_bytes(rest[:2], "big"), rest[2:]
-            except (IndexError, UnicodeError, OSError):
-                continue
-            # The same rule as TCP: public IPv4 only, never the Host itself. Endpoints already
-            # in peers passed this check, so a stream of datagrams is checked once.
-            if len(rest) < 2 or not port:
-                continue
-            if (ip, port) not in peers and not public_target(ip, source):
-                continue
-            peers[(ip, port)] = True
-            peers.move_to_end((ip, port))
-            if len(peers) > UDP_PEERS:
-                peers.popitem(last=False)
-            transport.sendto(data, (ip, port))
+                ip = names.get(host)
+                if ip is None:
+                    # Resolve once per name; datagrams meanwhile wait (a few) for the answer.
+                    if host not in waiting:
+                        if len(waiting) >= 16:
+                            return
+                        waiting[host] = []
+                        task = asyncio.create_task(lookup(host))
+                        lookups.add(task)
+                        task.add_done_callback(lookups.discard)
+                    if len(waiting[host]) < 16:
+                        waiting[host].append(payload)
+                    return
+            else:
+                return
+            port, data = int.from_bytes(rest[:2], "big"), rest[2:]
+        except (IndexError, UnicodeError, OSError):
+            return
+        # The same rule as TCP: public IPv4 only, never the Host itself. Endpoints already
+        # in peers passed this check, so a stream of datagrams is checked once.
+        if len(rest) < 2 or not port:
+            return
+        if (ip, port) not in peers and not public_target(ip, source):
+            return
+        peers[(ip, port)] = True
+        peers.move_to_end((ip, port))
+        if len(peers) > UDP_PEERS:
+            peers.popitem(last=False)
+        transport.sendto(data, (ip, port))
+
+    def arrived(payload):
+        meter.down += len(payload)
+        forward(payload)
+
+    async def frames():
+        while n := int.from_bytes(await reader.readexactly(2), "big"):
+            payload = await reader.readexactly(n)
+            if channel is not None and len(payload) + SEAL <= UDP_PACKET:
+                channel.active = False  # Local is using the TCP frames: answer there too.
+            arrived(payload)
+
+    if channel is not None:
+        channel.deliver = arrived
+    reading = asyncio.create_task(frames())
+    try:
+        # The association ends when Local ends it or after UDP_IDLE s without datagrams.
+        while (idle := loop.time() - last) < UDP_IDLE:
+            done, _ = await asyncio.wait({reading}, timeout=UDP_IDLE - idle)
+            if done:
+                reading.result()
+                return
     finally:
+        if channel is not None:
+            channel.deliver = None
+        for task in (reading, *lookups):
+            task.cancel()
+        await asyncio.gather(reading, *lookups, return_exceptions=True)
         transport.close()
 
 
@@ -540,6 +772,12 @@ class Proxy:
         self.socks_auth = (b"pap", secrets.token_urlsafe(24).encode())
         self.app_auth = (b"apps", secrets.token_urlsafe(24).encode())
         self.policy = TrafficPolicy()
+        # The datagram path: on the Host, the UDP tunnel port per local address and the
+        # associations using it; on Local, when to try the "V" operation again.
+        self.udp_ports = {}
+        self.channels = {}
+        self.udp_gate = asyncio.Lock()
+        self.datagrams_after = 0.0
 
     def status(self):
         return {"role": self.role, "running": self.listener is not None,
@@ -632,6 +870,11 @@ class Proxy:
             await listener.wait_closed()
         await self.drain_pool()
         await self.policy.close()
+        for port in self.udp_ports.values():
+            port.transport.close()
+        self.udp_ports.clear()
+        self.channels.clear()
+        self.datagrams_after = 0.0
         self.role, self.code, self.token, self.fingerprint, self.context = "", "", b"", b"", None
 
     def accept(self, handler, reader, writer):
@@ -713,7 +956,7 @@ class Proxy:
                     warm = None  # The warm connection went stale: retry once on a new one.
                     continue
                 if isinstance(exc, asyncio.IncompleteReadError) and op not in (b"P", b"T"):
-                    raise ValueError("The Host closed the connection. Update the Host to this version.") from exc
+                    raise HostTooOld("The Host closed the connection. Update the Host to this version.") from exc
                 error = self.host_error(exc, "waiting for the Host")
                 if error:
                     raise error from exc
@@ -806,15 +1049,25 @@ class Proxy:
                     await send(writer, b"N")
                     return
                 op = header[-1:]
-                if op not in (b"P", b"T", b"U"):
+                if op not in (b"P", b"T", b"U", b"V"):
                     return
                 await send(writer, b"Y")
                 if op == b"P":
                     return
-                udp = op == b"U"
+                udp = op in (b"U", b"V")
             if udp:
                 self.count += 1
-                return await relay_udp_host(reader, writer, source, self.meter)
+                channel = None
+                if op == b"V":
+                    channel, key = await self.host_channel(source)
+                try:
+                    if op == b"V":
+                        # Offer the datagram path: a fresh key and session id, or 0 without one.
+                        await send(writer, b"\x01" + channel.sealer.sid + key if channel else b"\x00")
+                    return await relay_udp_host(reader, writer, source, self.meter, channel)
+                finally:
+                    if channel is not None:
+                        self.channels.pop(channel.sealer.sid, None)
             async with asyncio.timeout(TIMEOUT):
                 try:
                     _, host, port = await read_target(reader)
@@ -830,6 +1083,56 @@ class Proxy:
                 dest.close()
                 if asyncio.current_task().cancelling():
                     abort(dest)
+
+    async def host_channel(self, source):
+        """A datagram path on the UDP port with the tunnel's TCP port number, on the address
+        the tunnel arrived on, so a port forward of TCP and UDP 8443 covers both. (None, b"")
+        when that UDP port can't be opened."""
+        async with self.udp_gate:
+            port = self.udp_ports.get(source)
+            if port is None or port.transport.is_closing():
+                try:
+                    transport, port = await asyncio.get_running_loop().create_datagram_endpoint(
+                        lambda: HostPort(self.channels), family=socket.AF_INET,
+                        local_addr=(source, self.listener.sockets[0].getsockname()[1]))
+                except (OSError, AttributeError, IndexError):
+                    return None, b""
+                tune(transport)
+                self.udp_ports[source] = port
+        key, sid = secrets.token_bytes(32), secrets.token_bytes(8)
+        while sid in self.channels:
+            sid = secrets.token_bytes(8)
+        channel = self.channels[sid] = HostChannel(port, key, sid)
+        return channel, key
+
+    async def open_udp(self):
+        """Open a UDP association on the Host: (reader, writer, datagram path or None).
+        A Host without the datagram path gets the older "U" operation."""
+        if time.monotonic() >= self.datagrams_after:
+            try:
+                reader, writer = await self.remote(b"V")
+            except HostTooOld:
+                self.datagrams_after = time.monotonic() + OLD_HOST_RETRY
+            else:
+                try:
+                    async with asyncio.timeout(TIMEOUT):
+                        offer = await reader.readexactly(1)
+                        sid, key = (await reader.readexactly(8), await reader.readexactly(32)) if offer == b"\x01" else (b"", b"")
+                except BaseException:
+                    abort(writer)
+                    raise
+                channel = None
+                if sid:
+                    host = (self.main_ip, self.main_port)
+                    try:
+                        transport, channel = await udp_endpoint(lambda: LocalChannel(key, sid, host), host,
+                                                                self.policy.egress == "astrill")
+                        tune(transport)
+                    except OSError:
+                        channel = None  # The TCP frames still carry the association.
+                return reader, writer, channel
+        reader, writer = await self.remote(b"U")
+        return reader, writer, None
 
     async def web_connect(self, reader, writer, host, port, ready, forward=None):
         """The same-user HTTP listener already applied the caller's traffic policy."""
@@ -881,7 +1184,7 @@ class Proxy:
                     abort(remote)
 
     async def serve_end(self, reader, writer):
-        remote = udp = None
+        remote = udp = channel = None
         direct = False
         direct_task = None
         try:
@@ -939,7 +1242,7 @@ class Proxy:
                             rr, remote = await self.upstream.connect(host, port)
                     elif req[1] == 3:
                         # UDP waits for the Host's "Y": a Host without UDP support says nothing.
-                        rr, remote = await self.remote(b"U")
+                        rr, remote, channel = await self.open_udp()
                         _, udp = await asyncio.get_running_loop().create_datagram_endpoint(
                             lambda: LocalUdp(policy, path), local_addr=(LOCAL_IP, 0), family=socket.AF_INET)
                     else:
@@ -973,7 +1276,7 @@ class Proxy:
                 else:
                     await pipe(reader, writer, rr, remote, self.meter, self.upstream)
             elif udp:
-                await relay_udp_local(reader, udp, rr, remote, self.meter)
+                await relay_udp_local(reader, udp, rr, remote, self.meter, channel)
             else:
                 await relay(reader, writer, rr, remote, confirm=self.confirm, meter=self.meter)
         finally:
@@ -982,6 +1285,8 @@ class Proxy:
                 await asyncio.gather(direct_task, return_exceptions=True)
             if udp:
                 udp.transport.close()
+            if channel is not None:
+                channel.transport.close()
             if remote:
                 remote.close()
                 if asyncio.current_task().cancelling():

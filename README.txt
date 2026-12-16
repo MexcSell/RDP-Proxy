@@ -42,6 +42,9 @@ the Host from Local's PUBLIC IPv4 only: in Windows Defender Firewall with
 Advanced Security, create an inbound Custom TCP rule with local port 8443
 and that remote IP under Scope. If a router is in front of the Host, forward
 TCP 8443 to the Host. The Host listens on all of its network interfaces.
+For faster games, voice calls and other UDP apps, also allow inbound UDP
+8443 from the same IP (a second rule, protocol UDP) and forward UDP 8443 on
+the router. Without it, UDP still works, inside the slower TCP tunnel.
 Local initiates the connection. Ports 1080 and 18768 on Local stay on its
 loopback interface. Port 1080 accepts authenticated SOCKS5 clients.
 The app password changes at each Start. Port 18768 accepts only programs
@@ -71,18 +74,38 @@ HTTP
   http(s)://<Direct IP> on any port     Direct from Local
   Other URL schemes, SSH, UDP, ping     Local's own connection
 
-SOCKS5
-  Start the proxy and set the HTTP and HTTPS proxy in each compatible app
-  to 127.0.0.1, port 18768. Open routed terminal sets these options for
-  command-line tools. Other programs follow Windows routing unless you
-  configure them to use SOCKS5. After Stop the HTTP helper normally goes
-  direct. Block TCP and Require Astrill keep the stopped helper blocked.
+ALL PROGRAMS (shown as SOCKS5 in older versions)
+  Run Open-Proxy.cmd as administrator. Every program's new public IPv4
+  connections, TCP and UDP, go through the Host without per-app settings.
+  The Host IP, LAN addresses, Direct IPs, existing connections and the
+  RDP ports stay on Local's own connection. DNS queries go over HTTPS
+  through the Host. New global IPv6 connections are blocked. Windows
+  routes, DNS settings and the Windows proxy setting are left alone.
+
+  Choose Windows routing (Packet routing or Virtual Ethernet) and
+  Application traffic (TCP + UDP, TCP only or UDP only); both work as
+  described under PROXY SERVER. Leave both traffic filters set to All.
+  Click Start proxy, then reopen apps so they make fresh connections.
+  Check exit IP should show the Host's IP. The Host must run this
+  version. Without administrator rights, use the HTTP route.
+
+  Apps can also use the local SOCKS5 server directly (Show SOCKS5 login).
+  After Stop the HTTP helper normally goes direct. Block TCP and Require
+  Astrill keep the stopped helper blocked.
+
+SOCKS5 · PER APP
+  No administrator rights are needed, and nothing changes system-wide.
+  Start the proxy, click Show SOCKS5 login, and set each app's SOCKS5
+  proxy to 127.0.0.1 port 1080 with that login (it changes at each Start).
+  Apps that only take an HTTP proxy can use 127.0.0.1 port 18768 instead.
+  Open routed terminal sets this up for command-line tools. Only the apps
+  you configure go through the Host; everything else uses Local's own
+  connection. UDP from these apps also uses the Host's UDP port 8443 when
+  it is open. The program and IP filters apply.
 
   Both routes leave network adapters under Windows and VPN control. With
   Astrill connected, the proxy uses its interface for destinations Windows
-  routes through Astrill. SOCKS5 leaves the Windows proxy setting alone.
-
-  See PROXY SERVER for all-program routing.
+  routes through Astrill.
 
 TCP, UDP AND TRAFFIC FILTERS
 
@@ -91,7 +114,7 @@ TCP, UDP AND TRAFFIC FILTERS
   Select an IP filter and enter literal IPv4 addresses or CIDR ranges.
   Save traffic settings before starting. With Proxy selected, traffic
   outside either filter goes direct. Hostnames do not match IP ranges.
-  For Proxy server with All programs, leave both filters set to All.
+  For All programs (Local or Proxy server), leave both filters set to All.
   See PROXY SERVER below for the available traffic choices.
 
   For SOCKS5, start Local or Proxy server, then use Show SOCKS5 login.
@@ -154,6 +177,15 @@ a page that Local downloads is uploaded by the Host. A home connection with
 does. Commercial VPNs use data-centre servers with far more upload capacity.
 To see what limits you, run a speed test on the Host (look at upload) and
 ping the Host IP from Local.
+
+UDP (games, voice calls, video calls) between Local and the Host: when UDP
+8443 is allowed and forwarded on the Host (see FIRST USE), every datagram
+travels as its own encrypted UDP packet, so a lost packet delays only
+itself, as with a VPN's UDP mode. Otherwise UDP travels inside the TCP
+tunnel, where one lost packet holds back everything behind it. Datagrams
+over 1,360 bytes also use the TCP tunnel, so routers never split them. If
+the Host's UDP port does not answer, Start in All programs says so; the
+connection still works over TCP.
 
 OPTIONAL FOR MUMUPLAYER ON LOCAL
 

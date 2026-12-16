@@ -5,7 +5,7 @@ h1{font-size:22px;line-height:1.15;letter-spacing:-.6px;margin:0;font-weight:650
 #status{background:#e0e5e5;color:#34454b;border-radius:20px;padding:4px 10px;font-size:12px;font-weight:650}#status.on{color:#075d48;background:#d4efe4}#status.pending{color:#805400;background:#fff0cc}
 .card,details{background:#fff;border:1px solid #cfdbda;border-radius:10px}.card{padding:12px 16px}
 fieldset{padding:0;border:0;margin:0 0 10px}legend,label[for]{font-weight:600;font-size:13px}legend{padding:0 0 5px}
-.choices{display:grid;grid-template-columns:1fr 1fr;gap:8px}#roles .choices{grid-template-columns:repeat(3,1fr)}
+.choices{display:grid;grid-template-columns:1fr 1fr;gap:8px}#roles .choices{grid-template-columns:repeat(3,1fr)}#modes .choices{grid-template-columns:none;grid-auto-flow:column;grid-auto-columns:1fr}
 .choices label{border:1px solid #bbc9c8;border-radius:7px;padding:7px 10px;font-size:14px;font-weight:600;cursor:pointer}.choices label:has(input:checked){border-color:#12755e;background:#edf7f2}.choices input{accent-color:#12755e;margin:0 6px 0 0}
 small{display:block;font-weight:400;color:#52626b;margin:2px 0 0 21px;font-size:12px}
 textarea,select,input[type=password],input[type=text]{margin:4px 0 8px;display:block;width:100%;border:1px solid #aabbb9;border-radius:6px;padding:6px 8px;font:13px/1.4 ui-monospace,Consolas,monospace;resize:vertical}
@@ -33,7 +33,7 @@ footer{align-items:baseline;font-size:12px}footer .link{font-size:12px;backgroun
 #routingOptions small,#protocolHelp{margin:0 0 10px;line-height:1.4}
 #routingOptions select{margin-bottom:4px}
 select{background:#fff;font-family:inherit}
-@media(max-width:480px){.choices,.fields,.fields.two{grid-template-columns:1fr}footer{flex-wrap:wrap}}
+@media(max-width:480px){.choices,.fields,.fields.two{grid-template-columns:1fr}#modes .choices{grid-template-columns:1fr;grid-auto-flow:row}footer{flex-wrap:wrap}}
 #secret{word-break:break-all}
 .message{max-height:10em;overflow:auto}
 #trafficBox{margin:0 0 10px;background:#f7faf9}

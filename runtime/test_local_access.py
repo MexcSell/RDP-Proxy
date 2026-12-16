@@ -327,6 +327,161 @@ class TunnelSpeedPathTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(loop.sock_recvfrom(target, 2048), 0.5)
         cw.close(); target.close(); client.close()
 
+    async def udp_fixture(self):
+        import socket as s
+        echo = s.socket(s.AF_INET, s.SOCK_DGRAM); echo.bind(("127.0.0.1", 0)); echo.setblocking(False)
+        client = s.socket(s.AF_INET, s.SOCK_DGRAM); client.bind(("127.0.0.1", 0)); client.setblocking(False)
+        self.addCleanup(echo.close)
+        self.addCleanup(client.close)
+        header = b"\0\0\0\x01" + bytes([127, 0, 0, 1]) + echo.getsockname()[1].to_bytes(2, "big")
+        return echo, client, header
+
+    async def ping_pong(self, echo, client, header, relay):
+        loop = asyncio.get_running_loop()
+        client.sendto(header + b"ping", relay)
+        data, host_side = await asyncio.wait_for(loop.sock_recvfrom(echo, 2048), 5)
+        self.assertEqual(data, b"ping")
+        echo.sendto(b"pong", host_side)
+        got, _ = await asyncio.wait_for(loop.sock_recvfrom(client, 2048), 5)
+        self.assertEqual(got, header + b"pong")
+
+    async def test_udp_travels_by_udp_once_the_host_answers(self):
+        import proxy
+        echo, client, header = await self.udp_fixture()
+        with unittest.mock.patch.object(proxy, "public_target", lambda ip, source: True):
+            (cr, cw), reply = await self.associate()
+            self.assertEqual(reply[1], 0)
+            relay = ("127.0.0.1", int.from_bytes(reply[8:10], "big"))
+            (channel,) = self.host.channels.values()
+            for _ in range(40):           # the first datagrams may use the TCP frames
+                await self.ping_pong(echo, client, header, relay)
+                if channel.active:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertTrue(channel.active)
+            # The Host now answers by UDP too: its sealed-packet counter moves, once per reply.
+            sent = channel.sealer.counter
+            await self.ping_pong(echo, client, header, relay)
+            self.assertEqual(channel.sealer.counter, sent + 1)
+            # A datagram too big for one unfragmented packet still arrives, by the TCP frames,
+            # and doesn't move the small ones off UDP.
+            loop = asyncio.get_running_loop()
+            client.sendto(header + b"x" * 2000, relay)
+            data, host_side = await asyncio.wait_for(loop.sock_recvfrom(echo, 4096), 5)
+            self.assertEqual(data, b"x" * 2000)
+            echo.sendto(b"y" * 2000, host_side)
+            got, _ = await asyncio.wait_for(loop.sock_recvfrom(client, 4096), 5)
+            self.assertEqual(got, header + b"y" * 2000)
+            self.assertEqual(channel.sealer.counter, sent + 1)
+            self.assertTrue(channel.active)
+            await self.ping_pong(echo, client, header, relay)
+            self.assertEqual(channel.sealer.counter, sent + 2)
+            self.local.meter.up -= 2007; self.local.meter.down -= 2007     # keep the 11-byte rounds below
+            self.host.meter.up -= 2007; self.host.meter.down -= 2007
+            # The same totals as the TCP frames would count: address (7 bytes) + data each way.
+            rounds = self.local.meter.up // 11
+            self.assertEqual((self.local.meter.up, self.local.meter.down), (11 * rounds, 11 * rounds))
+            self.assertEqual((self.host.meter.down, self.host.meter.up), (11 * rounds, 11 * rounds))
+            cw.close()
+            await cw.wait_closed()
+            for _ in range(50):           # Local's end of the association closes the Host's
+                if not self.host.channels:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(self.host.channels, {})
+
+    async def test_udp_to_a_hostname_is_resolved_once_on_the_host(self):
+        import proxy, socket as s
+        echo, client, _ = await self.udp_fixture()
+        loop = asyncio.get_running_loop()
+        original, lookups = loop.getaddrinfo, []
+
+        async def getaddrinfo(host, port, *args, **kwargs):
+            if host == "echo.example.":
+                lookups.append(host)
+                await asyncio.sleep(0.05)   # datagrams arriving meanwhile wait for the answer
+                return [(s.AF_INET, s.SOCK_DGRAM, 17, "", ("127.0.0.1", 0))]
+            return await original(host, port, *args, **kwargs)
+        name = b"echo.example"
+        header = b"\0\0\0\x03" + bytes([len(name)]) + name + echo.getsockname()[1].to_bytes(2, "big")
+        with unittest.mock.patch.object(loop, "getaddrinfo", getaddrinfo), \
+                unittest.mock.patch.object(proxy, "public_target", lambda ip, source: True):
+            (cr, cw), reply = await self.associate()
+            relay = ("127.0.0.1", int.from_bytes(reply[8:10], "big"))
+            client.sendto(header + b"one", relay)
+            client.sendto(header + b"two", relay)
+            got = {(await asyncio.wait_for(loop.sock_recvfrom(echo, 2048), 5))[0] for _ in range(2)}
+            self.assertEqual(got, {b"one", b"two"})
+            client.sendto(header + b"three", relay)
+            data, _ = await asyncio.wait_for(loop.sock_recvfrom(echo, 2048), 5)
+            self.assertEqual(data, b"three")
+            self.assertEqual(lookups, ["echo.example."])
+            cw.close()
+
+    async def test_udp_falls_back_to_tcp_without_a_host_udp_port(self):
+        import proxy
+        echo, client, header = await self.udp_fixture()
+        self.host.host_channel = unittest.mock.AsyncMock(return_value=(None, b""))
+        with unittest.mock.patch.object(proxy, "public_target", lambda ip, source: True):
+            (cr, cw), reply = await self.associate()
+            relay = ("127.0.0.1", int.from_bytes(reply[8:10], "big"))
+            for _ in range(3):
+                await self.ping_pong(echo, client, header, relay)
+            cw.close()
+        self.host.host_channel.assert_awaited()
+
+    async def test_udp_falls_back_to_tcp_when_udp_is_blocked(self):
+        import proxy
+        from split_app import SplitProxy
+        echo, client, header = await self.udp_fixture()
+        # A firewall in between drops every UDP packet to the Host's tunnel port.
+        with unittest.mock.patch.object(proxy.HostPort, "datagram_received", lambda self, data, addr: None), \
+                unittest.mock.patch.object(proxy, "public_target", lambda ip, source: True):
+            note = await SplitProxy.check_udp(self.local)
+            self.assertIn(f"UDP port {self.local.main_port} on the Host did not answer", note)
+            (cr, cw), reply = await self.associate()
+            relay = ("127.0.0.1", int.from_bytes(reply[8:10], "big"))
+            for _ in range(3):
+                await self.ping_pong(echo, client, header, relay)
+                await asyncio.sleep(0.1)
+            (channel,) = self.host.channels.values()
+            self.assertFalse(channel.active)
+            cw.close()
+
+    async def test_udp_with_a_host_from_before_the_datagram_path(self):
+        import proxy, time
+        echo, client, header = await self.udp_fixture()
+        await self.local.stop(); await self.host.stop()
+        serve_main = self.host.serve_main
+
+        async def before_datagrams(reader, writer):  # knows "U" but closes on "V"
+            head = await reader.readexactly(37)
+            if head[-1:] == b"V":
+                return
+            replay = asyncio.StreamReader()
+            replay.feed_data(head)
+            async def pump():
+                while data := await reader.read(65536):
+                    replay.feed_data(data)
+                replay.feed_eof()
+            task = asyncio.create_task(pump())
+            try:
+                await serve_main(replay, writer)
+            finally:
+                task.cancel()
+        self.host.serve_main = before_datagrams
+        await self.host.start("main")
+        self.local.main_port = self.host.listener.sockets[0].getsockname()[1]
+        await self.local.start("end", self.host.code)
+        self.socks_port = self.local.listener.sockets[0].getsockname()[1]
+        with unittest.mock.patch.object(proxy, "public_target", lambda ip, source: True):
+            (cr, cw), reply = await self.associate()
+            self.assertEqual(reply[1], 0)
+            relay = ("127.0.0.1", int.from_bytes(reply[8:10], "big"))
+            await self.ping_pong(echo, client, header, relay)
+            self.assertGreater(self.local.datagrams_after, time.monotonic())  # "U" for a while
+            cw.close()
+
     async def test_old_host_without_udp_is_reported(self):
         async def old_serve_main(reader, writer):   # a Host from before UDP support
             await reader.readexactly(37)
@@ -352,3 +507,37 @@ class TunnelSpeedPathTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DatagramSealTest(unittest.TestCase):
+    """The datagram path's packets: authentic, once, and only from the other side."""
+    def setUp(self):
+        import secrets
+        from proxy import Sealer
+        key, sid = secrets.token_bytes(32), secrets.token_bytes(8)
+        self.local, self.host = Sealer(key, sid, 0), Sealer(key, sid, 1)
+
+    def test_round_trip_both_ways(self):
+        from proxy import DATA, ACK
+        self.assertEqual(self.host.open(self.local.seal(DATA, b"\x01abc")), (DATA, b"\x01abc"))
+        self.assertEqual(self.local.open(self.host.seal(ACK, b"")), (ACK, b""))
+
+    def test_tampered_replayed_reflected_and_foreign_packets_are_dropped(self):
+        from proxy import DATA, Sealer
+        packet = self.local.seal(DATA, b"data")
+        bad = bytearray(packet); bad[-1] ^= 1
+        self.assertIsNone(self.host.open(bytes(bad)))            # tampered
+        self.assertIsNotNone(self.host.open(packet))
+        self.assertIsNone(self.host.open(packet))                # replayed
+        self.assertIsNone(self.local.open(self.local.seal(DATA, b"x")))  # reflected back to Local
+        other = Sealer(bytes(32), self.local.sid, 0)
+        self.assertIsNone(self.host.open(other.seal(DATA, b"x")))        # wrong key
+        self.assertIsNone(self.host.open(packet[:20]))           # truncated
+
+    def test_late_packets_inside_the_window_arrive_once(self):
+        from proxy import DATA, REPLAY_WINDOW
+        packets = [self.local.seal(DATA, bytes([i % 256])) for i in range(REPLAY_WINDOW + 5)]
+        self.assertIsNotNone(self.host.open(packets[-1]))
+        self.assertIsNotNone(self.host.open(packets[10]))       # late, but inside the window
+        self.assertIsNone(self.host.open(packets[10]))
+        self.assertIsNone(self.host.open(packets[0]))            # too old to tell apart from a replay

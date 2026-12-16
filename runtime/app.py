@@ -254,7 +254,7 @@ def show_error(text):
 
 
 ROLES = {"main": "Host", "end": "Local", "proxy": "Proxy server"}
-ROUTES = {"all": "All programs", "browser": "HTTP", "manual": "SOCKS5"}
+ROUTES = {"all": "All programs", "browser": "HTTP", "manual": "SOCKS5", "apps": "SOCKS5 per app"}
 
 
 def tray_status(proxy, panel):

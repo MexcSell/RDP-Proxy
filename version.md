@@ -7,6 +7,64 @@ the version number.
 
 ## Unreleased
 
+### Local: All programs through the Host, and UDP over UDP (2026-12-16)
+
+**Update both PCs.** The UDP datagram path needs a Host of this version. An
+older Host still works, with UDP inside the TCP tunnel.
+
+* **Fixed: Local's second Route (SOCKS5) did not send traffic through the
+  Host.** It only started the local listeners, so every program not set up
+  by hand used Local's own connection and IP. The route is now **All
+  programs**. It uses the packet router that Proxy server already uses
+  (Packet routing with WinDivert, or Virtual Ethernet; administrator rights
+  needed) and sends every program's new public IPv4 TCP and UDP connections
+  to the Host. The Host IP, LAN addresses and Direct IPs stay outside
+  capture, and DNS goes over HTTPS through the Host. Application traffic
+  (TCP + UDP, TCP only, UDP only), the Windows routing choice and the
+  all-filters rule work as for Proxy server. The HTTP route is unchanged.
+* **Added: UDP datagram path between Local and the Host** (new tunnel
+  operation `V`). App UDP (games, voice and video calls) travels as
+  AES-256-GCM-encrypted UDP packets on the Host's port 8443. Before, it went
+  inside the TCP tunnel, where one lost packet holds back the rest. Each
+  association gets a fresh key and session ID over the pinned TLS
+  connection. The protection covers replays, reflection and tampering.
+  Local's keepalive probes, every 10 s, keep NAT mappings open. UDP socket
+  buffers are 4 MiB. Sealed packets stay at or under 1,400 bytes so routers
+  never fragment them. The path falls back to the TCP frames on its own when
+  UDP 8443 is blocked, when answers stop, when a datagram carries more than
+  1,360 bytes, or when the Host is older. Start in All programs says so when the Host's UDP
+  port does not answer. To use it, allow and forward **UDP 8443** on the
+  Host as well as TCP 8443.
+* **Added: SOCKS5 · per app**, a third Route on Local (mode `apps`) next to
+  HTTP and All programs. It needs no administrator rights and changes nothing
+  system-wide. It starts only the listeners, and you set each app to
+  `127.0.0.1:1080` with the Show SOCKS5 login (or the HTTP proxy
+  `127.0.0.1:18768`). This keeps the per-app use that the SOCKS5 Route
+  offered before it became All programs. The choice shows only for Local
+  with the packet router and is remembered. Proxy server doesn't offer it and
+  refuses the value. The Route choices sit in one row, so the panel still
+  fits 700 × 700. The tray tooltip names it "SOCKS5 per app".
+* Changed messages: the panel labels Local's second Route **All programs**
+  when the packet router is available. The message for an old saved "All
+  programs" preference now says that it uses packet routing.
+* Unchanged: Proxy server mode (`upstream.py`, `pipe`, `relay_udp_upstream`,
+  `desktop_tunnel.py`, `packet/route.exe`). `test_proxy_server` passes
+  without changes.
+
+Verification: 116 Python tests and `test_panel.js` pass on Linux with
+Python 3.12 (9 skipped as before; `test_download_panel` needs Windows
+`ProgramFiles` and was not run). New tests cover Local's All programs start
+requests and the datagram path between a real Host and Local on loopback:
+the switch to UDP, a 2,000-byte datagram while UDP is active, UDP to a
+hostname, fallback without a Host UDP port, with UDP blocked or with a Host
+from before `V`, and tampered, replayed, reflected and wrong-key packets.
+`test_panel.js` covers the Local All programs and per-app SOCKS5 panel
+states and the fallback when Proxy server or an older program is selected.
+The one-row Route layout was not viewed in a real window. **Not tested:** anything Windows-only. That includes
+WinDivert capture with Local, the Windows Firewall and router forward for
+UDP 8443, UDP between two real PCs across the Internet, Astrill-pinned UDP
+sockets and any speed measurement of the datagram path.
+
 ### Windows proxy routing
 
 * The proxy editor offers HTTP, SOCKS5 and HTTP or SOCKS5. The combined

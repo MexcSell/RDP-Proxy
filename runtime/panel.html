@@ -32,10 +32,11 @@
 <fieldset id="modes"><legend>Route</legend><div class="choices">
 <label><input type="radio" name="mode" value="browser" checked><span id="browserLabel">HTTP</span><small>Changes the Windows browser proxy while active</small></label>
 <label><input type="radio" name="mode" value="manual"><span id="manualLabel">SOCKS5</span><small id="manualHint">Use the local SOCKS5 listener</small></label>
+<label id="appsChoice" hidden><input type="radio" name="mode" value="apps">SOCKS5 · per app<small>No administrator rights. Use Show SOCKS5 login to configure each app</small></label>
 </div>
 <small id="legacyRoute" hidden>An older copy is running. Exit the program and reopen it to use SOCKS5.</small>
 </fieldset>
-<p id="systemRoute" hidden><strong id="systemTitle">All programs</strong> · Run as administrator. New public IPv4 connections use the proxy. LAN and Direct IPs stay local.</p>
+<p id="systemRoute" hidden><strong id="systemTitle">All programs</strong> · Run as administrator. New public IPv4 connections use <span id="systemVia">the proxy</span>. LAN and Direct IPs stay local.</p>
 <div id="routingOptions">
 <div id="backendBox" hidden>
 <label for="backend">Windows routing</label>
@@ -122,7 +123,7 @@
 <li><b>On Local</b>, choose <b>Local</b>, enter the <b>Host IP</b> (and any <b>Direct IP</b>) under <b>Edit addresses</b>, paste the pairing code and click <b>Start proxy</b>.</li>
 <li>Under <b>Proxy server</b>, choose <b>Edit proxy</b> to set the protocol, server address, port and login. Choose <b>HTTP or SOCKS5</b> if your server supports both protocols on the same port. Then click <b>Save proxy</b>.</li>
 <li>For all programs, choose <b>Packet routing</b> or <b>Virtual Ethernet</b>, then <b>Start proxy</b>. Stop the proxy to switch methods. Virtual Ethernet adds a persistent TAP adapter for traffic Windows sends there. WinDivert handles the other eligible connections. Neither method edits Windows routes or adapter settings.</li>
-<li>For paired Local, <b>HTTP</b> sets the Windows proxy. For <b>SOCKS5</b>, set up each app using <b>Show SOCKS5 login</b>.</li></ol>
+<li>For paired Local, <b>HTTP</b> sets the Windows proxy. <b>All programs</b> (run as administrator) sends every program through the Host. <b>SOCKS5 · per app</b> needs no administrator rights: set up each app using <b>Show SOCKS5 login</b>.</li></ol>
 <p><b>Check exit IP</b> tests the tunnel. For command-line tools, use <b>Open routed terminal</b>. See README.txt for MuMuPlayer.</p>
 </details>
 <footer><span>Closing this tab keeps the proxy running.</span><button id="quit" class="link">Exit program</button></footer>
