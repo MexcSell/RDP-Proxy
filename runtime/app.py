@@ -57,8 +57,11 @@ async def check_ip(proxy):
                     # Host Proxy: this PC's own public IP, which others connect to.
                     import socket
                     r, w = await asyncio.open_connection(host, 443, family=socket.AF_INET)
-                elif proxy.mode == "all" and getattr(proxy.tun, "packet_backend", False):
+                elif (proxy.mode == "all" and getattr(proxy.tun, "packet_backend", False)
+                      and not (proxy.role == "client" and proxy.policy.ip_mode != "all")):
                     # Match a normal application, so the check also exercises packet capture.
+                    # Local Proxy's IP filter may leave the check service outside capture,
+                    # so its check goes through the local SOCKS5 listener instead.
                     import socket
                     r, w = await asyncio.open_connection(host, 443, family=socket.AF_INET)
                 else:

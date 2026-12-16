@@ -180,7 +180,12 @@ function render() {
     : needsProxy ? "Enter and save a proxy server first."
     : isLocal && editing ? "Save the addresses or cancel editing to start."
     : needsAddress ? "Enter a Host IP before starting."
-    : system && current.traffic && ($("program_mode").value !== "all" || $("ip_mode").value !== "all")
+    // Local Proxy's All programs applies the IP filter in the capture rule; nothing can filter by program.
+    : system && current.traffic && isClient && $("program_mode").value !== "all"
+      ? "All programs can't filter by program. Set Program filter to All, or choose HTTP or SOCKS5 \u00b7 per app."
+    : system && current.traffic && isClient && $("ip_mode").value !== "all" && !$("backendBox").hidden && $("backend").value === "ethernet"
+      ? "The IP filter works with Packet routing. Choose Packet routing, or set IP filter to All."
+    : system && current.traffic && !isClient && ($("program_mode").value !== "all" || $("ip_mode").value !== "all")
       ? "Open TCP, UDP and traffic filters and select All for both filters."
     : system && httpOnly && tcp === "block" ? "The HTTP server needs TCP. Set TCP to Proxy in the traffic settings."
     : system && current.traffic && protocol === "custom" ? "Set TCP and UDP to Proxy or Block, with at least one set to Proxy."

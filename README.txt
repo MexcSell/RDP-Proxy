@@ -384,7 +384,17 @@ Speed and poor connections:
   several connections at once.
 
 The Program filter and IP filter (under TCP, UDP and traffic filters) work
-as with Proxy. For All programs, set both to All.
+as with Proxy, with two differences:
+- "Proxy only listed IPs" also sends a site through the Host Proxy when you
+  ask for it by name and its address is listed. Local Proxy looks the name
+  up on this PC to check. Other sites use this PC's own connection.
+- All programs applies the IP filter as well. It can't filter by program,
+  because Windows hands the router packets, not program names: set Program
+  filter to All there, or use HTTP or SOCKS5 per app for a Program filter.
+  With the IP filter on, choose Packet routing (not Virtual Ethernet).
+Start says which traffic the filters leave on this PC's own connection.
+With an IP filter, Check exit IP goes through the Host Proxy directly, so it
+shows the far PC's address even when the check site is not listed.
 
 An older Host Proxy still works for websites, but it gets the login
 unencrypted and carries no UDP. Start says so; update the far PC. Once the

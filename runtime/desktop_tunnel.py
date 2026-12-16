@@ -7,6 +7,7 @@ import subprocess
 import hashlib
 import ipaddress
 import os
+import re
 import struct
 from pathlib import Path
 
@@ -75,7 +76,31 @@ def astrill_udp_ports():
     return ports
 
 
-def packet_filter(servers, direct, port, vpn_ports=()):
+# WinDivert compiles at most 256 tests (WINDIVERT_FILTER_MAXLEN); keep a margin.
+FILTER_TESTS = 240
+
+
+def filter_tests(rule):
+    """The number of field tests in a WinDivert rule: one compiled test each."""
+    return sum(word not in ("and", "or", "not") for word in re.findall(r"\b[a-zA-Z][\w.]*", rule))
+
+
+def ip_tests(networks, exclude):
+    """WinDivert tests for an IP filter: each listed network, or its complement."""
+    for net in networks:
+        first, last = net.network_address, net.broadcast_address
+        if first == last:
+            yield f"ip.DstAddr {'!=' if exclude else '=='} {first}"
+        elif exclude:
+            yield f"(ip.DstAddr < {first} or ip.DstAddr > {last})"
+        else:
+            yield f"(ip.DstAddr >= {first} and ip.DstAddr <= {last})"
+
+
+def packet_filter(servers, direct, port, vpn_ports=(), ip_filter=None):
+    """ip_filter, for Local Proxy, is (mode, networks) from the IP filter: "only" captures
+    just the listed public networks, "exclude" leaves them outside capture like Direct IPs.
+    DNS stays captured in "only" mode, so names still resolve through the proxy."""
     # Keep RDP outside capture in both directions, even before user space starts.
     rdp = " or ".join("(" + proto + "".join(f" and {proto}.{side}Port != {number}"
                       for number in sorted({3389, port}) for side in ("Src", "Dst")) + ")"
@@ -83,6 +108,12 @@ def packet_filter(servers, direct, port, vpn_ports=()):
     vpn = "".join(f" and (tcp or udp.SrcPort != {number})" for number in sorted(vpn_ports))
     exceptions = sorted({str(ipaddress.IPv4Address(ip)) for ip in (*servers, *direct)})
     exclude = "".join(f" and ip.DstAddr != {ip}" for ip in exceptions)
+    mode, networks = ip_filter or ("all", ())
+    selected = ""
+    if mode == "exclude" and networks:
+        exclude += "".join(" and " + test for test in ip_tests(networks, True))
+    elif mode == "only" and networks:
+        selected = " and (" + " or ".join(ip_tests(networks, False)) + ")"
     public = ("ip.DstAddr >= 1.0.0.0 and ip.DstAddr < 224.0.0.0"
               " and (ip.DstAddr < 10.0.0.0 or ip.DstAddr > 10.255.255.255)"
               " and (ip.DstAddr < 100.64.0.0 or ip.DstAddr > 100.127.255.255)"
@@ -90,10 +121,14 @@ def packet_filter(servers, direct, port, vpn_ports=()):
               " and (ip.DstAddr < 169.254.0.0 or ip.DstAddr > 169.254.255.255)"
               " and (ip.DstAddr < 172.16.0.0 or ip.DstAddr > 172.31.255.255)"
               " and (ip.DstAddr < 192.168.0.0 or ip.DstAddr > 192.168.255.255)")
-    return (f"outbound and !loopback and ({rdp}){vpn} and "
-            f"((ip{exclude} and (({public}) or tcp.DstPort == 53 or udp.DstPort == 53)) or "
+    rule = (f"outbound and !loopback and ({rdp}){vpn} and "
+            f"((ip{exclude} and ((({public}){selected}) or tcp.DstPort == 53 or udp.DstPort == 53)) or "
             "(ipv6 and ipv6.DstAddr >= 2000:: and ipv6.DstAddr < 4000:: and "
             "(udp or (tcp.Syn and !tcp.Ack))))")
+    if filter_tests(rule) > FILTER_TESTS:
+        raise ValueError("The IP filter has too many entries for All programs. "
+                         "Combine addresses into wider ranges, such as 192.0.2.0/24.")
+    return rule
 
 
 
@@ -121,13 +156,13 @@ class DesktopTunnel:
     notice = progress = failure = stop_notice = ""
     on_exit = process = job = watcher = None
 
-    async def start_packets(self, servers, direct, local_port, auth, udp, *, tcp=True):
-        await self._start(servers, direct, local_port, auth, udp, tcp, False)
+    async def start_packets(self, servers, direct, local_port, auth, udp, *, tcp=True, ip_filter=None):
+        await self._start(servers, direct, local_port, auth, udp, tcp, False, ip_filter)
 
-    async def start_ethernet(self, servers, direct, local_port, auth, udp, *, tcp=True):
-        await self._start(servers, direct, local_port, auth, udp, tcp, True)
+    async def start_ethernet(self, servers, direct, local_port, auth, udp, *, tcp=True, ip_filter=None):
+        await self._start(servers, direct, local_port, auth, udp, tcp, True, ip_filter)
 
-    async def _start(self, servers, direct, local_port, auth, udp, tcp, ethernet):
+    async def _start(self, servers, direct, local_port, auth, udp, tcp, ethernet, ip_filter=None):
         if self.process is not None:
             raise ValueError("Stop the current router before starting another one.")
         self.failure = self.notice = self.stop_notice = ""
@@ -135,9 +170,9 @@ class DesktopTunnel:
             raise ValueError("Run Open-Proxy.cmd as administrator for all-program routing.")
         await asyncio.to_thread(verify_files)
         port = rdp_port()
+        rule = packet_filter(servers, direct, port, await asyncio.to_thread(astrill_udp_ports), ip_filter)
         config = {"UDP": udp, "BlockTCP": not tcp, "User": auth[0].decode(),
-                  "Password": auth[1].decode(), "Port": local_port,
-                  "Filter": packet_filter(servers, direct, port, await asyncio.to_thread(astrill_udp_ports))}
+                  "Password": auth[1].decode(), "Port": local_port, "Filter": rule}
         if ethernet:
             from tap_device import ensure_device
             self.progress = "Preparing the persistent Virtual Ethernet adapter…"

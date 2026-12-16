@@ -400,6 +400,20 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   sent.length=0;
   await nodes.start.onclick();
   assert.deepEqual(sent.find(([url])=>url==='/api/start')[1],{role:'client',code:'',mode:'apps'});
+  // All programs: Local Proxy's IP filter works there; a program filter can't, so Start says so.
+  state.traffic={tcp:"proxy",udp:"proxy",program_mode:"all",programs:"",ip_mode:"only",ips:"8.8.8.0/24",egress:"auto"};
+  radios.mode.value='manual';
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.start.disabled,false);
+  state.traffic={...state.traffic,program_mode:"only",programs:"C:\\Apps\\game.exe"};
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.start.disabled,true);
+  assert.match(nodes.startReason.textContent,/can't filter by program/);
+  radios.mode.value='apps';
+  await vm.runInContext('render()',context);
+  assert.equal(nodes.start.disabled,false);
+  state.traffic={...state.traffic,program_mode:"all",programs:"",ip_mode:"all",ips:""};
+  await vm.runInContext('refresh()',context);
   // Running: no SOCKS5 login to show (apps need none), and the Host Proxy can't be edited.
   Object.assign(state,{running:true, role:'client', mode:'apps'});
   await vm.runInContext('refresh()',context);

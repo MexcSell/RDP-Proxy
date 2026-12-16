@@ -1,4 +1,5 @@
 import ctypes
+import ipaddress
 import socket
 import struct
 import tempfile
@@ -97,3 +98,31 @@ class Filters(unittest.TestCase):
             for ip in ("192.0.2.42", "192.0.2.9", "192.168.1.1", "10.1.1.1", "127.0.0.1"):
                 self.assertFalse(matches(ip, proto=proto))
             self.assertTrue(matches("192.168.1.1", dst_port=53, proto=proto))
+
+    def test_ip_filter_offline(self):
+        # Local Proxy's IP filter in the real WinDivert compiler, including a rule at the size cap.
+        verify_files()
+        dll = ctypes.WinDLL(str(PACKET / "WinDivert.dll"))
+
+        def matches(rule, dst, dst_port=443):
+            addr = (ctypes.c_uint32 * 20)()
+            addr[2] = 1 << 17
+            transport = struct.pack("!HHIIHHHH", 50000, dst_port, 1, 0, 0x5002, 512, 0, 0)
+            packet = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20+len(transport), 1, 0, 64, 6, 0,
+                                 socket.inet_aton("10.0.0.1"), socket.inet_aton(dst)) + transport
+            return bool(dll.WinDivertHelperEvalFilter(rule, packet, len(packet), addr))
+        nets = (ipaddress.IPv4Network("8.8.8.0/24"), ipaddress.IPv4Network("1.1.1.1/32"))
+        for mode, expected in (("only", {"8.8.8.8": True, "1.1.1.1": True, "9.9.9.9": False}),
+                               ("exclude", {"8.8.8.8": False, "1.1.1.1": False, "9.9.9.9": True})):
+            rule = packet_filter(["192.0.2.42"], [], 44222, [], (mode, nets)).encode()
+            self.assertTrue(dll.WinDivertHelperCompileFilter(rule, 0, None, 0, None, None))
+            for dst, captured in expected.items():
+                with self.subTest(mode=mode, dst=dst):
+                    self.assertEqual(matches(rule, dst), captured)
+        self.assertTrue(matches(packet_filter(["192.0.2.42"], [], 44222, [], ("only", nets)).encode(),
+                                "192.168.1.1", dst_port=53))
+        # 100 ranges: 236 field tests, just under the cap Start enforces.
+        many = [ipaddress.IPv4Network(f"{a}.0.0.0/16") for a in range(11, 111)]
+        rule = packet_filter(["192.0.2.42"], [], 44222, [], ("only", many)).encode()
+        self.assertTrue(dll.WinDivertHelperCompileFilter(rule, 0, None, 0, None, None))
+        self.assertTrue(matches(rule, "50.0.1.1"))

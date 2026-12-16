@@ -1423,7 +1423,9 @@ class Proxy:
                     policy = self.policy if app else None
                     path = await policy.identify(writer) if app else None
                     if app:
-                        action = policy.program_route("udp", path) if req[1] == 3 else policy.route("tcp", host, path)
+                        action = (policy.program_route("udp", path) if req[1] == 3
+                                  else await policy.resolve_route("tcp", host, path) if self.role == "client"
+                                  else policy.route("tcp", host, path))
                         if action == "block":
                             raise Refused(2, "Blocked by the traffic policy.")
                         direct = action == "direct"

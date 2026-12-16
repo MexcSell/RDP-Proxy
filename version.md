@@ -7,6 +7,38 @@ the version number.
 
 ## Unreleased
 
+### Local Proxy: filters in All programs and for sites by name
+
+* **Fixed:** Local Proxy's **All programs** route could not start while
+  either traffic filter was set. The IP filter now goes into the WinDivert
+  capture rule: "Proxy only listed IPs" captures just the listed public
+  ranges (DNS is still resolved through the Host Proxy), and "Exclude listed
+  IPs" leaves them on this PC's own connection, like Direct IPs. A rule too
+  large for WinDivert is refused at Start with a clear message. The Program
+  filter can't work in All programs, because the router sees packets, not
+  programs: Start and the panel now say so and point to HTTP or SOCKS5 · per
+  app. The IP filter there needs Packet routing, since Virtual Ethernet would
+  drop unlisted addresses that Windows sends to its adapter.
+* **Fixed:** under "Proxy only listed IPs", Local Proxy's **SOCKS5 · per
+  app** and **HTTP** routes sent every app that asks for a site by name
+  (browsers, most apps) to this PC's own connection. Local Proxy now looks
+  the name up on this PC and sends it through the Host Proxy when its
+  address is listed. Other roles are unchanged.
+* **Fixed:** with an IP filter, Local Proxy's **Check exit IP** in All
+  programs could show this PC's own IP, because the check service wasn't
+  captured. It now goes through the local SOCKS5 listener.
+* **Added:** Local Proxy's Start note says which traffic the Program and IP
+  filters leave on this PC's own connection.
+
+Verification: 159 Python tests and `test_panel.js` pass on Linux with
+Python 3.12, including 9 new `test_local_proxy` tests (a site by name on
+both routes, the IP filter handed to the router, the refused Program filter
+and Virtual Ethernet, Check exit IP, and the capture rule evaluated in
+Python). Removing each fix makes its test fail. A new Windows-only test in
+`test_desktop_tunnel` compiles and evaluates the rules with the real
+WinDivert DLL; it is skipped on Linux. **Not tested:** anything on Windows,
+including that test.
+
 ### Local Proxy role; Host proxy server renamed Host Proxy
 
 **Update both PCs** to use UDP and the new login: Local Proxy still carries

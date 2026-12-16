@@ -185,6 +185,7 @@ class WebRoutes:
         self.socks_port, self.port, self.socks_auth = socks_port, port, socks_auth
         self.server = None
         self.via_main = False
+        self.resolve_names = False  # Local Proxy: "only listed IPs" also matches hostnames
         self.direct_ips = ()
         self.clients = set()
         self.policy = TrafficPolicy()
@@ -257,7 +258,9 @@ class WebRoutes:
                     raise ValueError("Upgrades use the direct route")
                 host = target.hostname
                 if self.via_main:
-                    action = self.policy.route("tcp", host, await self.policy.identify(cw))
+                    path = await self.policy.identify(cw)
+                    action = (await self.policy.resolve_route("tcp", host, path) if self.resolve_names
+                              else self.policy.route("tcp", host, path))
                 else:
                     action = "block" if self.policy.tcp == "block" or self.policy.egress == "astrill" else "direct"
                 if action == "block":

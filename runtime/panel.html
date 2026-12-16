@@ -106,10 +106,10 @@
 <label for="ip_mode">IP filter</label>
 <select id="ip_mode"><option value="all">All destinations</option><option value="only">Proxy only listed IPs</option><option value="exclude">Exclude listed IPs</option></select>
 <textarea id="ips" rows="2" spellcheck="false" aria-label="IP addresses and networks" placeholder="IPv4 addresses or CIDR ranges, one per line"></textarea>
-<p>Filters apply to Proxy traffic. Both must match. Other requests go direct. IP rules match literal addresses, so “only listed IPs” sends hostnames direct.</p>
+<p>Filters apply to Proxy traffic. Both must match. Other requests go direct. IP rules match literal addresses, so “only listed IPs” sends hostnames direct. Local Proxy also looks up the site’s address on this PC and sends it through the Host Proxy when that address is listed.</p>
 <button id="saveTraffic">Save traffic settings</button>
 </fieldset>
-<p id="trafficHelp">For all programs, set both filters to All. Application traffic sets the TCP and UDP options above. UDP requires a paired Host or a SOCKS5 server with UDP support.</p>
+<p id="trafficHelp">For all programs, set both filters to All. Local Proxy: set Program filter to All; its IP filter works for all programs too. Application traffic sets the TCP and UDP options above. UDP requires a paired Host or a SOCKS5 server with UDP support.</p>
 <button class="secondary" id="showSocks" hidden>Show SOCKS5 login</button>
 <div id="socksLogin" hidden><p>127.0.0.1:1080 · User <code>apps</code> · Password for this session</p>
 <input id="socksPassword" type="text" readonly aria-label="SOCKS5 password"></div>

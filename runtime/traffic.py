@@ -1,6 +1,8 @@
 """Routing decisions for explicit proxy traffic, shared by HTTP and SOCKS5."""
+import asyncio
 import ipaddress
 import ntpath
+import socket
 from peer import ProgramMatcher, client_pid
 
 
@@ -73,3 +75,27 @@ class TrafficPolicy:
             return "proxy" if self.ip_mode == "exclude" else "direct"
         selected = any(address in net for net in self.networks)
         return "proxy" if selected == (self.ip_mode == "only") else "direct"
+
+    async def resolve_route(self, network, host, path):
+        """Local Proxy: "only listed IPs" also matches a hostname whose address is listed.
+
+        Apps ask for names, so without a lookup the allowlist sent every app direct. The
+        name is looked up on this PC only when the IP filter is "only"; excluded IPs stay
+        literal, so names still never reach local DNS just to evaluate an exclusion."""
+        action = self.program_route(network, path)
+        if action != "proxy" or self.ip_mode != "only":
+            return self.route(network, host, path)
+        name = host.rstrip(".")
+        try:
+            ipaddress.IPv4Address(name)
+            return self.route(network, host, path)
+        except ValueError:
+            pass
+        try:
+            async with asyncio.timeout(5):
+                infos = await asyncio.get_running_loop().getaddrinfo(
+                    name, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        except (OSError, TimeoutError, UnicodeError):
+            return "direct"
+        addresses = {ipaddress.IPv4Address(info[4][0]) for info in infos}
+        return "proxy" if any(a in net for a in addresses for net in self.networks) else "direct"

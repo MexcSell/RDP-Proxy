@@ -96,7 +96,8 @@ lists executables running as the current user. The native matcher checks
 the program opening the connection, which may be a browser network process.
 Unidentified clients are blocked when program filtering applies. Program
 and IPv4 rules both have to match for Proxy. Unmatched traffic goes direct.
-An IP allowlist sends hostnames direct because no extra DNS lookup is made.
+An IP allowlist sends hostnames direct because no extra DNS lookup is made,
+except in [Local Proxy](#local-proxy).
 Direct and Block apply to the whole selected protocol. **Require Astrill VPN**
 requires Windows to select that interface for the upstream socket. Explicit
 Direct routes and applications outside the proxy remain under Windows control.
@@ -250,6 +251,25 @@ three, each kept 10 seconds), so a new connection costs one round trip. A
 stalled setup is retried once on a fresh connection within 20 seconds, and
 an address that keeps failing cools down. **Accelerated HTTPS downloads**
 use several range requests through the local HTTP listener.
+
+**Filters.** The Program and IP filters apply to the HTTP and SOCKS5 · per
+app routes as in Proxy, with one addition: under **Proxy only listed IPs**,
+a hostname is looked up on this PC (`getaddrinfo`, IPv4, 5-second limit) and
+goes through the Host Proxy when one of its addresses is listed. The request
+still carries the name, so the far PC resolves it again. Excluded IPs stay
+literal, so names are never looked up just to check an exclusion. In **All
+programs**, the IP filter goes into the WinDivert capture rule: "only"
+captures just the listed public ranges (DNS on port 53 is still captured and
+resolved through the Host Proxy), and "exclude" leaves the listed ranges
+outside capture like Direct IPs. A rule over 240 field tests (WinDivert
+compiles at most 256) is refused at Start; each range costs two. The Program
+filter can't work there, since the router sees packets, not processes, so
+Start asks for Program filter All. The IP filter there needs **Packet
+routing**: Virtual Ethernet drops frames outside the rule, which would cut off
+unlisted addresses Windows sends to the adapter. **Check exit IP** goes
+through the local SOCKS5 listener while an IP filter is on, so it shows the
+far PC's address even when the check service isn't listed. Start's note
+names the traffic the filters leave on this PC's own connection.
 
 ## Speed
 
@@ -668,7 +688,13 @@ python -m unittest test_address_settings test_panel_cancel test_local_access tes
   it offers both methods) and the same-user check, the HTTP listener, an
   excluded IP going direct, UDP switching to sealed datagrams, the fallback
   to the TCP connection with UDP blocked, an older Host Proxy, and the
-  settings and Start notes.
+  settings and Start notes. It also checks the filters: a site by name under
+  "only listed IPs" on the SOCKS5 and HTTP routes, the IP filter passed to
+  the All programs router, the refused Program filter and Virtual Ethernet
+  there, Check exit IP through the Host Proxy, and the capture rule itself,
+  evaluated in Python for listed, unlisted, excluded and DNS packets, with
+  the WinDivert size limit. On Windows, `test_desktop_tunnel` also compiles
+  and evaluates these rules with the real WinDivert DLL.
 * `test_routing_choice` checks the panel's start requests. These include
   Local's All programs route through the packet router with the Host IP
   excluded, TCP only, and the filter rule. They also check Local's per-app
@@ -725,7 +751,9 @@ control panel window (`window.py`) and the tray icon (`tray.py`).
   IPv6 destinations, and it has no idle timeout for open connections.
 * **Local Proxy** needs a Host Proxy of this version for UDP and the
   challenge login. TCP between the PCs is not encrypted beyond what the
-  apps do themselves (HTTPS).
+  apps do themselves (HTTPS). Its All programs route can filter by IP but
+  not by program. Under "only listed IPs", the names it checks are looked
+  up with this PC's DNS.
 * Host Proxy and Local Proxy have not yet been tested on Windows, through
   Windows Firewall or a router port forward, or between two networks.
 

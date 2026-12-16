@@ -25,6 +25,19 @@ LEGACY_ROUTE = ("The old All programs adapter was removed to protect VPN adapter
 ROLES = ("main", "end", "proxy", "server", "client")
 OLD_HOST_PROXY = ("The far PC runs an older Host Proxy, so the login is sent unencrypted and UDP is "
                   "unavailable. Update the program there.")
+# Windows hands the packet router packets, not program names, so All programs can
+# filter by address only.
+PROGRAM_FILTER_ALL = ("All programs chooses traffic by address, not by program. Set Program filter to All, "
+                      "or use HTTP or SOCKS5 per app, where the Program filter works.")
+IP_FILTER_ETHERNET = "The IP filter works with Packet routing. Choose Packet routing, or set IP filter to All."
+# Local Proxy: said at Start, so traffic a filter leaves on this PC's own connection is no surprise.
+FILTER_NOTES = {
+    ("program", "only"): "Only the selected programs use the Host Proxy. Other programs use this PC’s own connection.",
+    ("program", "exclude"): "The selected programs use this PC’s own connection.",
+    ("ip", "only"): "Only the listed IPs, and sites whose address is listed, use the Host Proxy. "
+                    "Other addresses use this PC’s own connection.",
+    ("ip", "exclude"): "The listed IPs use this PC’s own connection.",
+}
 
 
 class SplitProxy(Proxy):
@@ -449,7 +462,14 @@ class SplitProxy(Proxy):
                 raise ValueError("Save traffic settings before starting.")
             if desktop_route:
                 policy = self.policy
-                if policy.program_mode != "all" or policy.ip_mode != "all":
+                if role == "client" and policy.program_mode != "all":
+                    raise ValueError(PROGRAM_FILTER_ALL)
+                # Virtual Ethernet drops frames outside the capture rule, so an IP filter there
+                # would cut off unlisted addresses that Windows sends to the adapter.
+                if role == "client" and policy.ip_mode != "all" and backend == "ethernet":
+                    raise ValueError(IP_FILTER_ETHERNET)
+                # Local Proxy's IP filter goes into the capture rule itself.
+                if policy.program_mode != "all" or (policy.ip_mode != "all" and role != "client"):
                     raise ValueError("Set both traffic filters to All for all-program routing.")
                 if "direct" in (policy.tcp, policy.udp) or "proxy" not in (policy.tcp, policy.udp):
                     raise ValueError("Select TCP, UDP or TCP + UDP before starting.")
@@ -497,6 +517,7 @@ class SplitProxy(Proxy):
                         if mode in ("manual", "all") and self.policy.tcp == "block" and not udp_ok:
                             raise ValueError(self.note or OLD_HOST_PROXY)
                     self.routes.socks_port = self.listener.sockets[0].getsockname()[1]
+                    self.routes.resolve_names = role == "client"
                     await self.routes.listen()
                     await self.routes.switch(True)
                     if mode == "all":
@@ -525,8 +546,11 @@ class SplitProxy(Proxy):
                             else:
                                 servers = self.upstream.ips
                                 udp = self.upstream.kind == "socks5" and self.policy.udp == "proxy" and not self.note
+                            extra = {}
+                            if role == "client" and self.policy.ip_mode != "all":
+                                extra["ip_filter"] = (self.policy.ip_mode, self.policy.networks)
                             await start(servers, self.routes.direct_ips, self.routes.socks_port,
-                                        self.socks_auth, udp, tcp=self.policy.tcp == "proxy")
+                                        self.socks_auth, udp, tcp=self.policy.tcp == "proxy", **extra)
                         else:
                             from tun import build_config
                             servers = self.main_ip if role == "end" else self.upstream.ips
@@ -546,6 +570,8 @@ class SplitProxy(Proxy):
                                      f"login, or its HTTP and HTTPS proxy to {HOST}:{self.routes.port}.")
                     else:
                         self.note = f"Set the app’s HTTP and HTTPS proxy to {HOST}:{self.routes.port}."
+                    if role == "client":
+                        self.note = " ".join(filter(None, (self.note, *self.filter_notes())))
                     endpoints = [self.main_ip] if role == "end" else self.upstream.ips
                     self.note = " ".join(filter(None, (self.note, route_note(endpoints))))
                     if role == "client" and self.upstream.legacy:
@@ -573,6 +599,10 @@ class SplitProxy(Proxy):
                 self.remember(role=role, mode=mode, strict=strict)
             return self.status()
 
+    def filter_notes(self):
+        return [FILTER_NOTES[kind, mode] for kind, mode in
+                (("program", self.policy.program_mode), ("ip", self.policy.ip_mode)) if mode != "all"]
+
     def check_not_on_this_pc(self):
         """All programs mode would send a proxy program on this PC its own traffic again."""
         if any(ipaddress.IPv4Address(ip).is_loopback or is_local_address(ip) for ip in self.upstream.ips):
@@ -583,6 +613,7 @@ class SplitProxy(Proxy):
         if self.local_direct is not None:
             self.routes.direct_ips, self.local_direct = self.local_direct, None
         self.note, self.pin_upstream = "", False
+        self.routes.resolve_names = False
 
     async def stop(self):
         async with self.actions:
