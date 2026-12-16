@@ -7,14 +7,28 @@
 <fieldset id="roles"><legend>This computer</legend><div class="choices">
 <label><input type="radio" name="role" value="main">Host<small>Shares its connection</small></label>
 <label><input type="radio" name="role" value="end" checked>Local<small>Uses the Host</small></label>
-<label><input type="radio" name="role" value="proxy">Proxy server<small>HTTP or SOCKS5</small></label>
+<label><input type="radio" name="role" value="proxy">Proxy<small>HTTP or SOCKS5</small></label>
+<label><input type="radio" name="role" value="server">Host proxy server<small>Others use this PC</small></label>
 </div></fieldset>
 <div id="mainFields" hidden><div class="row"><span>Host listener</span><strong id="mainAddr"></strong></div>
 <div id="pairBox" hidden><button class="secondary" id="reveal">Show pairing code</button>
 <div id="secretBox" hidden><label for="secret">Share privately with Local</label>
 <textarea id="secret" readonly rows="2" spellcheck="false"></textarea><button class="secondary" id="copy">Copy pairing code</button></div></div></div>
+<div id="serverFields" hidden>
+<div id="serverView"><div class="row"><span>Listener</span><strong id="serverAddr"></strong></div>
+<div class="row"><span>User name</span><strong id="serverUser"></strong></div>
+<div class="address-controls"><button class="secondary" id="editServer" disabled>Edit port and login</button><button class="secondary" id="showServer">Show login to share</button><small id="serverHint">Stop the proxy to change the port or login.</small></div>
+<div id="serverShare" hidden><label for="serverText">Give this privately to the person using your proxy (SOCKS5 or HTTP)</label>
+<textarea id="serverText" readonly rows="4" spellcheck="false"></textarea><button class="secondary" id="copyServer">Copy</button></div></div>
+<div id="serverEditor" hidden>
+<div class="fields login"><div><label for="serverPort">Port</label><input type="text" id="serverPort" inputmode="numeric" spellcheck="false" autocomplete="off" maxlength="5" placeholder="1080"></div>
+<div><label for="serverUserInput">User name</label><input type="text" id="serverUserInput" spellcheck="false" autocomplete="off" maxlength="255"></div>
+<div><label for="serverPassword">Password</label><input type="text" id="serverPassword" spellcheck="false" autocomplete="off" maxlength="255"></div></div>
+<div class="address-controls"><button class="secondary" id="generateLogin" type="button">Generate random login</button><button class="secondary" id="randomPort" type="button">Random port</button></div>
+<div class="address-controls"><button id="saveServer">Save port and login</button><button class="secondary" id="cancelServer">Cancel</button></div>
+</div></div>
 <div id="endFields">
-<div id="proxyView" hidden><div class="row"><span>Proxy server</span><strong id="proxyAddr"></strong></div>
+<div id="proxyView" hidden><div class="row"><span>Proxy</span><strong id="proxyAddr"></strong></div>
 <div class="row"><span>Direct IP</span><strong id="proxyDirect"></strong></div>
 <p id="upstreamHealth" hidden></p>
 <div class="address-controls"><button class="secondary" id="editProxy" disabled>Edit proxy</button><small id="proxyHint">Stop the proxy to change it.</small></div></div>
@@ -121,9 +135,10 @@
 <ol><li><b>On the Host</b>, choose <b>Host</b> and click <b>Start proxy</b>, then copy the pairing code. The Host needs no address settings.</li>
 <li><b>Allow the incoming connection.</b> Allow inbound TCP <code>8443</code> on the Host, ideally only from Local's public IP. If a router is in front of the Host, forward that port to it.</li>
 <li><b>On Local</b>, choose <b>Local</b>, enter the <b>Host IP</b> (and any <b>Direct IP</b>) under <b>Edit addresses</b>, paste the pairing code and click <b>Start proxy</b>.</li>
-<li>Under <b>Proxy server</b>, choose <b>Edit proxy</b> to set the protocol, server address, port and login. Choose <b>HTTP or SOCKS5</b> if your server supports both protocols on the same port. Then click <b>Save proxy</b>.</li>
+<li>Under <b>Proxy</b>, choose <b>Edit proxy</b> to set the protocol, server address, port and login. Choose <b>HTTP or SOCKS5</b> if your server supports both protocols on the same port. Then click <b>Save proxy</b>.</li>
 <li>For all programs, choose <b>Packet routing</b> or <b>Virtual Ethernet</b>, then <b>Start proxy</b>. Stop the proxy to switch methods. Virtual Ethernet adds a persistent TAP adapter for traffic Windows sends there. WinDivert handles the other eligible connections. Neither method edits Windows routes or adapter settings.</li>
-<li>For paired Local, <b>HTTP</b> sets the Windows proxy. <b>All programs</b> (run as administrator) sends every program through the Host. <b>SOCKS5 · per app</b> needs no administrator rights: set up each app using <b>Show SOCKS5 login</b>.</li></ol>
+<li>For paired Local, <b>HTTP</b> sets the Windows proxy. <b>All programs</b> (run as administrator) sends every program through the Host. <b>SOCKS5 · per app</b> needs no administrator rights: set up each app using <b>Show SOCKS5 login</b>.</li>
+<li><b>Host proxy server</b> makes this PC a SOCKS5 and HTTP proxy for other people. Set the port and login (or generate one), allow that TCP port inbound in Windows Firewall, forward it on your router, click <b>Start proxy</b> and share <b>Show login to share</b> privately.</li></ol>
 <p><b>Check exit IP</b> tests the tunnel. For command-line tools, use <b>Open routed terminal</b>. See README.txt for MuMuPlayer.</p>
 </details>
 <footer><span>Closing this tab keeps the proxy running.</span><button id="quit" class="link">Exit program</button></footer>

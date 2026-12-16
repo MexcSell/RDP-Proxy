@@ -6,13 +6,17 @@ the same version. An active older copy owns the shared ports and launcher
 lock. Opening another copy may bring up the older panel. Schedule the
 changeover separately if the old version is carrying live traffic.
 
-Three choices under "This computer":
+Four choices under "This computer":
   Host           shares its Internet connection. It needs no address
                  settings.
   Local          uses the Host's connection. You enter the Host IP here.
-  Proxy server   uses a SOCKS5 or HTTP proxy server instead of a Host. You
+  Proxy          uses a SOCKS5 or HTTP proxy server instead of a Host. You
                  enter the proxy's address, port, user name and password.
-                 See PROXY SERVER below.
+                 See PROXY below.
+  Host proxy server
+                 makes this PC an ordinary SOCKS5 and HTTP proxy that other
+                 people use with your IP, a port and a login. They don't
+                 need this program. See HOST PROXY SERVER below.
 
 FIRST USE
 
@@ -84,7 +88,7 @@ ALL PROGRAMS (shown as SOCKS5 in older versions)
 
   Choose Windows routing (Packet routing or Virtual Ethernet) and
   Application traffic (TCP + UDP, TCP only or UDP only); both work as
-  described under PROXY SERVER. Leave both traffic filters set to All.
+  described under PROXY. Leave both traffic filters set to All.
   Click Start proxy, then reopen apps so they make fresh connections.
   Check exit IP should show the Host's IP. The Host must run this
   version. Without administrator rights, use the HTTP route.
@@ -114,10 +118,10 @@ TCP, UDP AND TRAFFIC FILTERS
   Select an IP filter and enter literal IPv4 addresses or CIDR ranges.
   Save traffic settings before starting. With Proxy selected, traffic
   outside either filter goes direct. Hostnames do not match IP ranges.
-  For All programs (Local or Proxy server), leave both filters set to All.
-  See PROXY SERVER below for the available traffic choices.
+  For All programs (Local or Proxy), leave both filters set to All.
+  See PROXY below for the available traffic choices.
 
-  For SOCKS5, start Local or Proxy server, then use Show SOCKS5 login.
+  For SOCKS5, start Local or Proxy, then use Show SOCKS5 login.
   Configure the client with 127.0.0.1 port 1080 and the displayed login.
   UDP requires SOCKS5 UDP ASSOCIATE and a compatible upstream or Host.
   An HTTP proxy has no UDP relay.
@@ -156,7 +160,7 @@ Pre-existing terminals keep their environments.
 
 STOP AND QUICK CHECK
 
-In Local's HTTP mode or Proxy server's Browsers mode, Stop restores the
+In Local's HTTP mode or Proxy's Browsers mode, Stop restores the
 previous Windows browser proxy setting. Make a fresh request after
 switching. If the app closed unexpectedly while running, reopen
 Open-Proxy.cmd to restore the saved browser settings.
@@ -222,12 +226,12 @@ Chromium proxy support: https://chromium.googlesource.com/chromium/src/+/HEAD/ne
 Android system proxy: https://developer.android.com/studio/run/emulator-networking-proxy
 WinINet connection options: https://learn.microsoft.com/windows/win32/wininet/setting-and-retrieving-internet-options
 
-PROXY SERVER
+PROXY
 
 Use this role with a proxy provider. You need the server address, port
 and any login the provider supplied. No Host PC or pairing code is needed.
 
-1. Run Open-Proxy.cmd as administrator for All programs. Choose Proxy server,
+1. Run Open-Proxy.cmd as administrator for All programs. Choose Proxy,
    then Edit proxy. The editor opens automatically on first use.
 2. Under Proxy protocol, choose the option your provider supports.
 
@@ -290,6 +294,50 @@ HTTP or other services from working.
 For automatic startup, the optional --start-proxy argument to runtime/app.py
 starts the saved proxy in All programs mode with the remembered Windows
 routing choice when launching a new copy.
+
+HOST PROXY SERVER
+
+Use this role to let someone far away use this PC's Internet connection
+from any app that supports a SOCKS5 or HTTP proxy.
+
+1. Choose Host proxy server. On first use the editor opens with a random
+   port and a random login. Change them if you like: Generate random login
+   and Random port make new ones. Click Save port and login.
+2. Allow that TCP port inbound: in Windows Defender Firewall with Advanced
+   Security, create an inbound TCP rule for the port, ideally limited to
+   the other person's public IP under Scope. If a router is in front of
+   this PC, forward the TCP port to it.
+3. Click Start proxy, then Check exit IP: it shows this PC's public IPv4
+   address. Click Show login to share and send the address, port, user name
+   and password privately. In their app they choose SOCKS5 (or HTTP) and
+   enter those four values.
+
+Every connection needs the login. A wrong password is answered after a
+one-second delay, and an address that gets the login wrong 10 times in a
+minute is cut off for the rest of that minute. A long random password is
+what really keeps guessers out. The proxy reaches only public IPv4 Internet
+addresses, never this PC or your LAN. It carries TCP: websites, HTTPS and
+most apps. SOCKS5 UDP (used by some games and voice calls) is not offered.
+Sites see this PC's public IP.
+
+SOCKS5 and HTTP proxies send the login without encryption. HTTPS pages stay
+encrypted, but anyone on the network path can see the login and which sites
+are visited. Generate a new login if it may have leaked, and stop the proxy
+when it is not needed. This PC runs one role at a time: while it is a Host
+proxy server it is not a Host or Local.
+
+If it does not work:
+* To test on this PC, use 127.0.0.1 or this PC's LAN IP as the address.
+  Many routers do not let a computer inside the LAN reach their own public
+  IP.
+* If a VPN is on, Check exit IP shows the VPN's address, and others cannot
+  connect to it. Turn the VPN off.
+* If the router's own WAN address differs from Check exit IP, the Internet
+  provider shares one public IP among many customers (carrier-grade NAT).
+  Port forwarding cannot work then; ask the provider for a public IP.
+* Some apps look up website names themselves and send an IPv6 address,
+  which this proxy refuses. Turn on remote DNS in the app (in Firefox:
+  Proxy DNS when using SOCKS v5; in curl: socks5h://).
 
 CHANGING ADDRESSES
 

@@ -11,6 +11,7 @@ if (location.hash) {
 let sample = null, rates = null, polled = 0;
 let current = null, busy = false, closed = false, lastError = "", checking = null, editing = false, starting = false, stopping = false, prompted = false, pickRole = false;
 let proxyEditing = false, proxyPrompted = false;
+let serverEditing = false, serverPrompted = false, publicIp = "";
 let trafficDirty = false, backendDirty = false;
 const trafficKeys = ["tcp", "udp", "egress", "program_mode", "programs", "ip_mode", "ips"];
 const KIND = {socks5: "SOCKS5", http: "HTTP", http_auto: "HTTP or SOCKS5"};
@@ -47,11 +48,13 @@ function render() {
   const running = current.running;
   const connecting = starting || Boolean(current.starting);
   const isMain = role() === "main", isProxy = role() === "proxy", isLocal = role() === "end";
+  const isServer = role() === "server", hostProxy = current.host_proxy;
   // Local's per-app SOCKS5 route sits next to All programs. Proxy server and older
   // programs don't offer it: fall back to a route that needs no administrator rights.
   const appsRoute = isLocal && Boolean(current.packet_system);
   $("appsChoice").hidden = !appsRoute;
-  if (!appsRoute && mode() === "apps") pick("mode", current.packet_system ? "browser" : "manual");
+  // Only where the Route choices are shown: Host and Host proxy server leave Local's choice alone.
+  if (!appsRoute && (isProxy || isLocal) && mode() === "apps") pick("mode", current.packet_system ? "browser" : "manual");
   // Older programs serving this panel know nothing of proxy servers.
   const hasProxy = "proxy_server" in current, server = current.proxy_server;
   const needsProxy = isProxy && hasProxy && !server;
@@ -105,14 +108,27 @@ function render() {
   $("roles").disabled = busy || running || connecting;
   $("modes").disabled = busy || running || connecting;
   $("mainFields").hidden = !isMain;
-  $("endFields").hidden = isMain;
+  $("endFields").hidden = isMain || isServer;
+  // Host proxy server: this PC is a SOCKS5 and HTTP proxy for other computers.
+  $("serverFields").hidden = !isServer;
+  $("serverView").hidden = serverEditing;
+  $("serverEditor").hidden = !serverEditing;
+  $("serverAddr").textContent = hostProxy ? "All network interfaces, port " + hostProxy.port : "Not set";
+  $("serverUser").textContent = hostProxy ? hostProxy.user : "Not set";
+  $("editServer").disabled = busy || running || connecting || serverEditing || !("host_proxy" in current);
+  $("showServer").hidden = !hostProxy;
+  $("showServer").disabled = busy;
+  $("serverHint").hidden = !running;
+  $("saveServer").disabled = busy || running;
+  $("cancelServer").disabled = busy;
+  if (!isServer || !hostProxy) hideServerShare();
   $("trafficBox").hidden = !current.traffic;
-  $("downloads").hidden = !running || isMain || !current.traffic;
+  $("downloads").hidden = !running || isMain || isServer || !current.traffic;
   $("addJob").disabled = busy || !running;
   if ($("downloads").hidden) $("downloads").open = false;
   $("trafficFields").disabled = busy || running || connecting;
-  $("showSocks").hidden = !running || isMain;
-  if (!running || isMain) hideLogin();
+  $("showSocks").hidden = !running || isMain || isServer;
+  if (!running || isMain || isServer) hideLogin();
   $("pairBox").hidden = !running || !isMain;
   $("inputBox").hidden = running || !isLocal;
   $("legacyRoute").hidden = !legacy;
@@ -135,6 +151,9 @@ function render() {
   // The address editor belongs to Local; an open editor must not block the Host.
   const reason = stale || (isProxy && !hasProxy) || (legacy && !isMain && mode() === "manual")
     ? "An older copy is running. Choose Exit program in the tray, then run the updated Open-Proxy.cmd as administrator."
+    : isServer && !("host_proxy" in current) ? "An older copy is running. Exit the program and reopen it to use Host proxy server."
+    : isServer && serverEditing ? "Save the port and login or cancel editing to start."
+    : isServer && !hostProxy ? "Set the port and login first."
     : isProxy && proxyEditing ? "Save the proxy settings or cancel editing to start."
     : needsProxy ? "Enter and save a proxy server first."
     : isLocal && editing ? "Save the addresses or cancel editing to start."
@@ -143,7 +162,7 @@ function render() {
       ? "Open TCP, UDP and traffic filters and select All for both filters."
     : system && httpOnly && tcp === "block" ? "The HTTP server needs TCP. Set TCP to Proxy in the traffic settings."
     : system && current.traffic && protocol === "custom" ? "Set TCP and UDP to Proxy or Block, with at least one set to Proxy."
-    : trafficDirty && !isMain && !system ? "Save the traffic settings before starting." : "";
+    : trafficDirty && !isMain && !isServer && !system ? "Save the traffic settings before starting." : "";
   $("startReason").hidden = !reason || running || connecting;
   $("startReason").textContent = reason;
   $("start").disabled = busy || running || connecting || Boolean(reason);
@@ -172,7 +191,7 @@ function render() {
     + current.completed + " connections";
   $("mainAddr").textContent = "All network interfaces, port " + (current.port || 8443);
   // In All programs mode every program is already routed, so no special terminal is needed.
-  $("terminal").hidden = !running || isMain || legacy || system;
+  $("terminal").hidden = !running || isMain || isServer || legacy || system;
   $("terminal").disabled = busy;
   if (!running || !isMain) {
     $("secret").value = ""; $("secretBox").hidden = true; $("reveal").textContent = "Show pairing code";
@@ -210,6 +229,7 @@ function promptForAddress() {
   // Local can't start without a Host IP, so open the editor once when it is missing.
   if (!prompted && current && !current.running && current.main_ip === "" && role() === "end") {prompted = true; openEditor();}
   if (!proxyPrompted && current && !current.running && current.proxy_server === null && role() === "proxy") {proxyPrompted = true; openProxyEditor();}
+  if (!serverPrompted && current && !current.running && current.host_proxy === null && role() === "server") {serverPrompted = true; openServerEditor();}
 }
 let readingJobs = false;
 let jobState = "";
@@ -369,8 +389,72 @@ $("saveProxy").onclick = () => act(async () => {
   current = await api("proxy", {kind:$("proxyKind").value, host:$("proxyHost").value.trim(), port:$("proxyPort").value.trim(),
     user:$("proxyUser").value.trim(), password, keep_password: password ? "0" : "1", direct_ips:$("proxyDirectIps").value});
   $("proxyPassword").value = ""; proxyEditing = false;
-  message("Proxy server saved. Start the proxy to use it.");
+  message("Proxy saved. Start the proxy to use it.");
 });
+// Random logins: unambiguous letters and digits, without modulo bias.
+function randomText(length, alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789") {
+  let text = "";
+  const limit = 256 - 256 % alphabet.length;
+  while (text.length < length) {
+    for (const byte of crypto.getRandomValues(new Uint8Array(length * 2))) {
+      if (byte < limit && text.length < length) text += alphabet[byte % alphabet.length];
+    }
+  }
+  return text;
+}
+function randomPort() {
+  // 20000 to 49151: below Windows' dynamic ports, where Hyper-V and WSL often reserve blocks.
+  return String(20000 + crypto.getRandomValues(new Uint32Array(1))[0] % 29152);
+}
+function generateLogin() {
+  $("serverUserInput").value = "u" + randomText(7, "abcdefghijkmnpqrstuvwxyz23456789");
+  $("serverPassword").value = randomText(20);
+}
+function openServerEditor() {
+  const saved = current.host_proxy;
+  $("serverPort").value = saved ? String(saved.port) : randomPort();
+  if (saved) {
+    $("serverUserInput").value = saved.user;
+    $("serverPassword").value = "";
+    $("serverPassword").placeholder = "Saved \u00b7 leave blank to keep";
+  } else {
+    generateLogin();
+    $("serverPassword").placeholder = "At least 8 characters";
+  }
+  serverEditing = true; hideServerShare(); render(); $("serverPort").focus();
+}
+function hideServerShare() {
+  $("serverText").value = "";
+  $("serverShare").hidden = true;
+  $("showServer").textContent = "Show login to share";
+}
+async function showServerShare() {
+  const login = await api("host_login");
+  $("serverText").value = "Address: " + (publicIp || "this PC's public IPv4 address (Check exit IP shows it)") +
+    "\nPort: " + login.port + "\nUser name: " + login.user + "\nPassword: " + login.password +
+    "\nProtocol: SOCKS5 or HTTP";
+  $("serverShare").hidden = false;
+  $("showServer").textContent = "Hide login";
+}
+$("editServer").onclick = openServerEditor;
+$("generateLogin").onclick = () => { generateLogin(); message("New login generated. Save it to use it."); };
+$("randomPort").onclick = () => { $("serverPort").value = randomPort(); };
+$("cancelServer").onclick = () => { serverEditing = false; $("serverPassword").value = ""; render(); };
+$("saveServer").onclick = () => act(async () => {
+  const password = $("serverPassword").value;
+  current = await api("host_proxy", {port:$("serverPort").value.trim(), user:$("serverUserInput").value.trim(),
+    password, keep_password: password ? "0" : "1"});
+  $("serverPassword").value = ""; serverEditing = false;
+  message("Port and login saved. Start the proxy to accept connections.");
+});
+$("showServer").onclick = () => act(async () => {
+  if (!$("serverShare").hidden) return hideServerShare();
+  await showServerShare();
+});
+$("copyServer").onclick = async () => {
+  try {await navigator.clipboard.writeText($("serverText").value); message("Login copied. Send it privately.");}
+  catch(e) {$("serverText").focus(); $("serverText").select(); message("Press Ctrl+C to copy the selected text.");}
+};
 $("cancelAddresses").onclick = () => { editing = false; render(); };
 $("saveAddresses").onclick = () => act(async () => {
   current = await api("addresses", {main_ip:$("mainIp").value.trim(), direct_ips:$("directIps").value});
@@ -387,7 +471,7 @@ $("start").onclick = () => act(async () => {
     trafficDirty = false;
   }
   const via = role() === "proxy" ? "the proxy server" : "the Host";
-  message(role() === "main" ? "Starting listener…" : "Connecting to " + via + "…");
+  message(role() === "main" || role() === "server" ? "Starting listener…" : "Connecting to " + via + "…");
   const request = {role:role(), code:$("pair").value.trim(), mode:mode()};
   if (!$("backendBox").hidden) {
     request.mode = "manual";
@@ -396,7 +480,8 @@ $("start").onclick = () => act(async () => {
   result = await api("start", request);
   } finally { starting = false; }
   $("pair").value = ""; lastError = "";
-  message((role() === "main" ? "Ready. Share the pairing code with Local." : result.mode === "all" ? "Routing new eligible public IPv4 connections through " + (role() === "end" ? "the Host." : "the proxy.") : mode() === "manual" || mode() === "apps"
+  message((role() === "main" ? "Ready. Share the pairing code with Local." : role() === "server"
+    ? "Proxy server is running on port " + (current.host_proxy ? current.host_proxy.port : "") + ". Share your public IP, the port and the login privately." : result.mode === "all" ? "Routing new eligible public IPv4 connections through " + (role() === "end" ? "the Host." : "the proxy.") : mode() === "manual" || mode() === "apps"
     ? "SOCKS5 proxy is running."
     : "Windows routing is on. Open a new page in a browser that uses the Windows proxy.") + (result.note ? " " + result.note : ""));
 });
@@ -409,7 +494,8 @@ $("stop").onclick = async () => {
     finally { stopping = false; await refresh().catch(e => message(e.message, true)); }
     return;
   }
-  await act(async () => {if (checking) checking.abort(); await api("stop"); message("Stopped. Local uses its own connection again.");});
+  await act(async () => {if (checking) checking.abort(); await api("stop");
+    message(current?.role === "server" ? "Stopped. The proxy server no longer accepts connections." : "Stopped. Local uses its own connection again.");});
 };
 $("reveal").onclick = () => act(async () => {
   if (!$("secretBox").hidden) {
@@ -424,9 +510,16 @@ $("copy").onclick = async () => {
 $("check").onclick = async () => {
   if (checking || busy || closed) return;
   checking = new AbortController(); render();
-  message("Checking the public IPv4 address through your proxy…");
+  message(current.role === "server" ? "Checking this PC's public IPv4 address…" : "Checking the public IPv4 address through your proxy…");
   try {
     const check = await api("check", {}, checking.signal);
+    if (current.role === "server") {
+      publicIp = check.ip;
+      message("This PC's public IP: " + check.ip + ". Others connect to " + check.ip + ":" + current.host_proxy.port +
+        " with your login. Behind a router, forward that TCP port to this PC.");
+      if (!$("serverShare").hidden) await showServerShare();
+      return;
+    }
     if (current.role === "proxy") {
       const mismatch = check.matches_server === false;
       message("Exit IP: " + check.ip + (mismatch

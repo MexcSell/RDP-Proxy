@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import collections
 import contextlib
 import hashlib
@@ -10,6 +11,7 @@ import ssl
 import struct
 import time
 
+import h11
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -18,6 +20,7 @@ from upstream import ProxyRefused, UpstreamUdp, address, SETUP_BUDGET
 from windows_egress import open_upstream, udp_endpoint, AstrillUnavailable
 from traffic import TrafficPolicy
 from peer import check_user
+from routing import event, forward_http, parse_target
 
 MAIN_PORT = 8443
 LISTEN_ALL = "0.0.0.0"  # Host accepts the tunnel on every network interface.
@@ -36,6 +39,8 @@ POOL_MIN, POOL_MAX = 2, 16
 POOL_AGE = 8.0
 POOL_IDLE = 60.0  # Stop keeping warm connections after this long without traffic.
 EMPTY_BIND = b"\x00" * 6
+AUTH_DELAY = 1.0  # Host proxy server: seconds before answering a wrong login, to slow guessing
+AUTH_LIMIT, AUTH_WINDOW = 10, 60.0  # wrong logins per client IP within the window before it is refused
 
 
 class Refused(Exception):
@@ -759,6 +764,8 @@ class Proxy:
         self.token = b""
         self.count = 0
         self.upstream = None                 # proxy server mode: an upstream.Upstream
+        self.host_proxy = None               # Host proxy server: {"port", "user", "password"}
+        self.auth_failures = {}              # Host proxy server: client IP -> times of wrong logins
         self.pin_upstream = False            # All programs: UDP relays must be upstream.ips
         self.meter = Meter()
         self.last = ""
@@ -829,8 +836,12 @@ class Proxy:
                         if exc.fault:
                             raise ValueError(str(exc)) from exc
                     addr, port, handler = LOCAL_IP, self.local_port, self.serve_end
+                elif role == "server":
+                    if not self.host_proxy:
+                        raise ValueError("Save the port and login first (Edit port and login).")
+                    addr, port, handler = LISTEN_ALL, self.host_proxy["port"], self.serve_public
                 else:
-                    raise ValueError("Choose Host, Local or Proxy server.")
+                    raise ValueError("Choose Host, Local, Proxy or Host proxy server.")
                 try:
                     tls_options = ({"ssl": self.context, "ssl_handshake_timeout": TIMEOUT,
                                     "ssl_shutdown_timeout": 2} if role == "main" else {})
@@ -838,7 +849,7 @@ class Proxy:
                         lambda r, w: self.accept(handler, r, w), addr, port,
                         family=socket.AF_INET, start_serving=False, **tls_options)
                 except OSError as exc:
-                    if role == "main":
+                    if role in ("main", "server"):
                         raise ValueError(f"Cannot listen on port {port}. Check that no other program uses it.") from exc
                     raise ValueError(f"Cannot listen on {addr}:{port}. Close the app already using this port.") from exc
                 if role == "end":
@@ -1078,6 +1089,141 @@ class Proxy:
                 await send(writer, b"\x00")
             self.count += 1
             await relay(dr, dest, reader, writer, meter=self.meter)
+        finally:
+            if dest:
+                dest.close()
+                if asyncio.current_task().cancelling():
+                    abort(dest)
+
+    def locked_out(self, ip):
+        now = time.monotonic()
+        times = [t for t in self.auth_failures.get(ip, ()) if now - t < AUTH_WINDOW]
+        if times:
+            self.auth_failures[ip] = times
+        else:
+            self.auth_failures.pop(ip, None)
+        return len(times) >= AUTH_LIMIT
+
+    def failed_login(self, ip):
+        if len(self.auth_failures) > 4096:
+            self.auth_failures.clear()  # bounded memory; the limit is a brake, not a ban list
+        self.auth_failures.setdefault(ip, []).append(time.monotonic())
+
+    def login_matches(self, user, password, login):
+        expected = (login["user"] + "\0" + login["password"]).encode()
+        return hmac.compare_digest(user + b"\0" + password, expected)
+
+    async def serve_public(self, reader, writer):
+        """Host proxy server: SOCKS5 or HTTP from other computers, with the saved login.
+        Like the Host, it reaches only public IPv4 destinations, never this PC or its LAN,
+        and each connection leaves from the address the client connected to."""
+        login = self.host_proxy
+        source = writer.get_extra_info("sockname")[0]
+        if ipaddress.IPv4Address(source).is_loopback:
+            source = "0.0.0.0"  # A client on this PC: leave by normal routing, not loopback.
+        client = writer.get_extra_info("peername")[0]
+        if self.locked_out(client):
+            return  # Too many wrong logins from this address in the last minute.
+        async with asyncio.timeout(TIMEOUT):
+            first = await reader.readexactly(1)
+        if first == b"\x05":
+            return await self.serve_public_socks(reader, writer, source, login, client)
+        return await self.serve_public_http(first, reader, writer, source, login, client)
+
+    async def serve_public_socks(self, reader, writer, source, login, client):
+        dest = None
+        try:
+            async with asyncio.timeout(TIMEOUT):
+                n = (await reader.readexactly(1))[0]
+                if 2 not in await reader.readexactly(n):
+                    await send(writer, b"\x05\xff")   # a login is always required
+                    return
+                await send(writer, b"\x05\x02")
+                ver, n = await reader.readexactly(2)
+                user = await reader.readexactly(n)
+                password = await reader.readexactly((await reader.readexactly(1))[0])
+                if self.locked_out(client):
+                    return  # Checked again here: connections opened in advance get no extra guesses.
+                if ver != 1 or not self.login_matches(user, password, login):
+                    self.failed_login(client)
+                    await asyncio.sleep(AUTH_DELAY)
+                    await send(writer, b"\x01\x01")
+                    return
+                await send(writer, b"\x01\x00")
+                try:
+                    # TCP CONNECT only: UDP ASSOCIATE is answered "command not supported".
+                    _, host, port = await read_target(reader)
+                    dr, dest = await dial_destination(host, port, source)
+                except Refused as exc:
+                    await send(writer, socks_reply(exc.code))
+                    return
+                await send(writer, socks_reply(0))
+            self.count += 1
+            # Like the Host: up is what this PC sends to the client, down what it receives.
+            await pipe(dr, dest, reader, writer, self.meter)
+        finally:
+            if dest:
+                dest.close()
+                if asyncio.current_task().cancelling():
+                    abort(dest)
+
+    async def serve_public_http(self, first, reader, writer, source, login, peer):
+        client = h11.Connection(h11.SERVER)
+        client.receive_data(first)
+        dest = None
+
+        async def answer(status, reason, headers=()):
+            # IDLE: the request itself was malformed; h11 still allows an error response.
+            if client.our_state in (h11.SEND_RESPONSE, h11.IDLE):
+                await send(writer, client.send(h11.Response(status_code=status, reason=reason, headers=[
+                    *headers, (b"content-length", b"0"), (b"connection", b"close")])))
+
+        try:
+            async with asyncio.timeout(TIMEOUT):
+                req = await event(client, reader)
+                if not isinstance(req, h11.Request):
+                    return
+                supplied = [v for k, v in req.headers if k == b"proxy-authorization"]
+                if supplied and self.locked_out(peer):
+                    return
+                try:
+                    scheme, _, encoded = supplied[0].partition(b" ")
+                    user, _, password = base64.b64decode(encoded.strip(), validate=True).partition(b":")
+                    ok = len(supplied) == 1 and scheme.lower() == b"basic" and self.login_matches(user, password, login)
+                except (IndexError, ValueError):
+                    ok = False
+                if not ok:
+                    if supplied:
+                        self.failed_login(peer)
+                        await asyncio.sleep(AUTH_DELAY)
+                    return await answer(407, b"Proxy Authentication Required",
+                                        [(b"proxy-authenticate", b'Basic realm="proxy"')])
+                target, port = parse_target(req)
+                if any(k == b"upgrade" for k, _ in req.headers):
+                    raise ValueError("Upgrades are not supported.")
+                host = target.hostname
+                try:
+                    ipaddress.IPv4Address(host)
+                except ValueError:
+                    host = full_hostname(host)
+                    if host is None:
+                        raise Refused(8, "A full Internet hostname is required.")
+                dr, dest = await dial_destination(host, port, source)
+            self.count += 1
+            if req.method == b"CONNECT":
+                await send(writer, client.send(h11.Response(status_code=200, reason=b"Connection Established", headers=[])))
+                extra, _ = client.trailing_data
+                if extra:
+                    await send(dest, extra)
+                    self.meter.down += len(extra)
+                return await pipe(dr, dest, reader, writer, self.meter)
+            stream = HttpStream(reader, writer, False, self.meter)   # counts the client side
+            await forward_http(req, target, client, stream, stream, dr, dest)
+        except Refused as exc:
+            await answer(403 if exc.code == 2 else 502, b"Forbidden" if exc.code == 2 else b"Bad Gateway")
+        except (ValueError, UnicodeError, h11.ProtocolError):
+            with contextlib.suppress(h11.ProtocolError):
+                await answer(400, b"Bad Request")
         finally:
             if dest:
                 dest.close()

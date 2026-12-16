@@ -7,7 +7,7 @@ const nodes = Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(m => [m
 // One checked radio per group: role (main/end) and mode (browser/all).
 const radios = {role:{value:'end'}, mode:{value:'browser'}};
 const state = {running:true, role:'end', preferred:'end', paired:true, completed:4, main:'198.51.100.7:8443', last:''};
-const context = vm.createContext({document:{getElementById:id=>nodes[id],querySelector:q=>{const m=/name=(\w+)\](?:\[value="(\w+)"\])?/.exec(q); if(!m) return null; if(m[2]) return {set checked(v){if(v) radios[m[1]].value=m[2];}}; return radios[m[1]];},querySelectorAll:()=>[]},location:{hash:'#key',pathname:'/'},sessionStorage:{setItem(){},getItem(){}},history:{replaceState(){}},fetch:async()=>({ok:true,json:async()=>state}),setInterval(){}});
+const context = vm.createContext({document:{getElementById:id=>nodes[id],querySelector:q=>{const m=/name=(\w+)\](?:\[value="(\w+)"\])?/.exec(q); if(!m) return null; if(m[2]) return {set checked(v){if(v) radios[m[1]].value=m[2];}}; return radios[m[1]];},querySelectorAll:()=>[]},location:{hash:'#key',pathname:'/'},sessionStorage:{setItem(){},getItem(){}},history:{replaceState(){}},fetch:async()=>({ok:true,json:async()=>state}),setInterval(){},crypto:require('node:crypto').webcrypto});
 (async()=>{
   vm.runInContext(source,context);
   await vm.runInContext('refresh(true)',context);
@@ -109,6 +109,13 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   assert.equal(nodes.backendBox.hidden,true);
   assert.equal(nodes.transportBox.hidden,true);
   assert.equal(nodes.start.disabled,false);
+  // Looking at Host or Host proxy server, where no Route is shown, keeps Local's choice.
+  for (const other of ['main','server']) {
+    radios.role.value=other;
+    vm.runInContext('render()',context);
+    assert.equal(radios.mode.value,'apps');
+  }
+  radios.role.value='end';
   // Proxy server doesn't offer it: the choice hides and falls back to Browsers.
   radios.role.value='proxy';
   vm.runInContext('render()',context);
@@ -289,6 +296,59 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   assert.equal(calls[0].limit,'512');
   assert.equal(calls[1].action,'list');
   assert.equal(nodes.fileUrl.value,'');
+  // Host proxy server: the role hides the other roles' settings, opens the port and login
+  // editor once with a random port and login, and shows the password only on request.
+  const sent=[];
+  context.fetch=async (url,options)=>{
+    const data=JSON.parse(options.body); sent.push([url,data]);
+    if (url==='/api/host_proxy') state.host_proxy={port:Number(data.port),user:data.user,password_saved:true};
+    if (url==='/api/host_login') return {ok:true,json:async()=>({port:state.host_proxy.port,user:state.host_proxy.user,password:'p4ssw0rdXYZ'})};
+    return {ok:true,json:async()=>state};
+  };
+  Object.assign(state,{running:false, starting:false, role:'', preferred:'server', host_proxy:null});
+  radios.role.value='server';
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.serverFields.hidden,false);
+  assert.equal(nodes.endFields.hidden,true);
+  assert.equal(nodes.mainFields.hidden,true);
+  assert.equal(nodes.serverEditor.hidden,false);
+  const port=Number(nodes.serverPort.value);
+  assert.ok(Number.isInteger(port) && port>=20000 && port<49152);
+  assert.match(nodes.serverUserInput.value,/^u[a-z2-9]{7}$/);
+  assert.match(nodes.serverPassword.value,/^[A-Za-z2-9]{20}$/);
+  const firstPassword=nodes.serverPassword.value;
+  nodes.generateLogin.onclick();
+  assert.notEqual(nodes.serverPassword.value,firstPassword);
+  assert.equal(nodes.start.disabled,true);
+  assert.match(nodes.startReason.textContent,/Save the port and login/);
+  await nodes.saveServer.onclick();
+  const saves=()=>sent.filter(([url])=>url==='/api/host_proxy').map(([,data])=>data);
+  assert.equal(saves()[0].port,String(port));
+  assert.equal(saves()[0].keep_password,'0');
+  assert.equal(nodes.serverEditor.hidden,true);
+  assert.equal(nodes.serverPassword.value,'');
+  assert.equal(nodes.start.disabled,false);
+  assert.equal(nodes.serverAddr.textContent,'All network interfaces, port '+port);
+  await nodes.showServer.onclick();
+  assert.equal(nodes.serverShare.hidden,false);
+  assert.match(nodes.serverText.value,new RegExp('Port: '+port+'\nUser name: '+state.host_proxy.user+'\nPassword: p4ssw0rdXYZ'));
+  // Editing again hides the shared login and keeps the saved password when left empty.
+  nodes.editServer.onclick();
+  assert.equal(nodes.serverShare.hidden,true);
+  assert.equal(nodes.serverPassword.value,'');
+  await nodes.saveServer.onclick();
+  assert.equal(saves()[1].keep_password,'1');
+  // Running: Check exit IP is offered; editing, SOCKS5 login, terminal and downloads are not.
+  Object.assign(state,{running:true, role:'server'});
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.check.hidden,false);
+  assert.equal(nodes.editServer.disabled,true);
+  assert.equal(nodes.serverHint.hidden,false);
+  assert.equal(nodes.showSocks.hidden,true);
+  assert.equal(nodes.terminal.hidden,true);
+  assert.equal(nodes.downloads.hidden,true);
+  assert.match(html, /value="proxy">Proxy<small>/);
+  assert.match(html, /value="server">Host proxy server</);
   console.log('Panel status, protocol and routing choices, program picker and cancellation tests passed.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 

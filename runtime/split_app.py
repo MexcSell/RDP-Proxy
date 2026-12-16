@@ -19,8 +19,9 @@ MODES = ("browser", "manual", "apps")
 BACKENDS = ("packet", "ethernet")
 LEGACY_ROUTE = ("The old All programs adapter was removed to protect VPN adapters. All programs now "
                 "uses packet routing: run Open-Proxy.cmd as administrator and choose it again.")
-# This computer: the Host, Local (through the Host), or Local through a proxy server.
-ROLES = ("main", "end", "proxy")
+# This computer: the Host, Local (through the Host), Local through a proxy server ("Proxy"),
+# or a proxy server that other computers use with a login ("Host proxy server").
+ROLES = ("main", "end", "proxy", "server")
 
 
 class SplitProxy(Proxy):
@@ -79,6 +80,16 @@ class SplitProxy(Proxy):
         except (OSError, ValueError, KeyError, TypeError):
             self.proxy_settings = None
             self.last = "The saved proxy server could not be read. Enter it again under Edit proxy."
+        # Host proxy server: the port and the login other computers use, encrypted for this
+        # Windows user because the file holds a password.
+        self.host_proxy_file = folder / "host-proxy.bin"
+        try:
+            if self.host_proxy_file.exists():
+                saved = load(self.host_proxy_file)
+                self.host_proxy = self.validate_host_proxy(str(saved["port"]), saved["user"], saved["password"])
+        except (OSError, ValueError, KeyError, TypeError):
+            self.host_proxy = None
+            self.last = "The saved proxy server login could not be read. Enter it again under Edit port and login."
         # The last role and routing method are not secret, so they are kept in plain JSON.
         self.preferences_file = folder / "preferences.json"
         self.preferences = {"role": "", "mode": "browser", "strict": True, "backend": "packet"}
@@ -172,6 +183,49 @@ class SplitProxy(Proxy):
             self.last = ""
             return self.status()
 
+    @staticmethod
+    def validate_host_proxy(port, user, password):
+        try:
+            number = int(port.strip())
+        except ValueError:
+            number = 0
+        if not 1 <= number <= 65535:
+            raise ValueError("Enter a port from 1 to 65535.")
+        if number == PORT:
+            raise ValueError(f"Port {PORT} is used by this program's local helper. Choose another port.")
+        user = user.strip()
+        if not user or not password:
+            raise ValueError("Enter a user name and password, or click Generate random login. "
+                             "The proxy server always requires a login.")
+        if len(user) > 255 or len(password) > 255:
+            raise ValueError("The user name and password can have at most 255 characters each.")
+        if any(not 33 <= ord(c) <= 126 for c in user + password):
+            raise ValueError("Use letters, digits and symbols only, without spaces.")
+        if ":" in user:
+            raise ValueError("The user name can't contain a colon.")
+        if len(password) < 8:
+            raise ValueError("Use a password of at least 8 characters.")
+        return {"port": number, "user": user, "password": password}
+
+    async def configure_host_proxy(self, port, user, password, keep_password):
+        """Save the Host proxy server's port and login. keep_password keeps the saved
+        password when the field is left empty."""
+        async with self.actions:
+            if self.listener:
+                raise ValueError("Stop the proxy before changing the port or login.")
+            if keep_password and not password and self.host_proxy:
+                password = self.host_proxy["password"]
+            settings = self.validate_host_proxy(port, user, password)
+            save(self.host_proxy_file, settings)
+            self.host_proxy = settings
+            self.last = ""
+            return self.status()
+
+    def host_login(self):
+        if not self.host_proxy:
+            raise ValueError("Save the port and login first (Edit port and login).")
+        return dict(self.host_proxy)
+
     async def configure(self, main_ip, direct_ips):
         async with self.actions:
             if self.listener:
@@ -229,7 +283,10 @@ class SplitProxy(Proxy):
                 # The password never goes back to the panel.
                 "proxy_server": {"kind": "http_auto" if server.get("socks_fallback") else server["kind"], "host": server["host"], "port": server["port"],
                                  "user": server["user"], "password_saved": bool(server["password"]),
-                                 "direct_ips": server["direct_ips"]} if server else None}
+                                 "direct_ips": server["direct_ips"]} if server else None,
+                # The Host proxy server's password is only sent by host_login, on request.
+                "host_proxy": {"port": self.host_proxy["port"], "user": self.host_proxy["user"],
+                               "password_saved": True} if self.host_proxy else None}
 
     async def check_udp(self):
         """All programs mode carries UDP, which a Host older than this version refuses.
@@ -296,7 +353,7 @@ class SplitProxy(Proxy):
                 if desktop_route and (self.mode != "all" or backend != self.backend):
                     raise ValueError("Stop the proxy before switching routing methods.")
                 return await super().start(role, code)
-            if role != "main" and self.policy_error:
+            if role in ("end", "proxy") and self.policy_error:
                 raise ValueError("Save traffic settings before starting.")
             if desktop_route:
                 policy = self.policy
@@ -389,7 +446,7 @@ class SplitProxy(Proxy):
                     raise
             if desktop_route:
                 self.remember(role=role, mode="manual", strict=strict, backend=backend)
-            elif role == "main":
+            elif role in ("main", "server"):
                 self.remember(role=role)
             else:
                 self.remember(role=role, mode=mode, strict=strict)
@@ -430,7 +487,7 @@ class SplitProxy(Proxy):
 
     def terminal(self):
         if not self.listener or self.role not in ("end", "proxy"):
-            raise ValueError("Start Local or Proxy server first.")
+            raise ValueError("Start Local or Proxy first.")
         env = {k:v for k,v in os.environ.items() if not k.lower().endswith("_proxy")}
         # The local helper already sends direct-connection addresses straight out,
         # so they are left out of the environment that every child program inherits.

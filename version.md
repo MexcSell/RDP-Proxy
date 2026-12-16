@@ -7,6 +7,50 @@ the version number.
 
 ## Unreleased
 
+### Host proxy server role; Proxy server renamed Proxy
+
+* **Added: Host proxy server**, a fourth choice under *This computer*. It
+  makes this PC an ordinary SOCKS5 and HTTP proxy that other people use with
+  this PC's IP, a port and a login. They don't need this program.
+  * **Settings:** set the port, user name and password under **Edit port and
+    login**. **Generate random login** and **Random port** fill them in, and
+    first use opens the editor already filled. Random ports are 20000 to
+    49151, below the Windows range that Hyper-V and WSL often reserve. The
+    settings are saved DPAPI-encrypted in `host-proxy.bin`. A login is
+    always required.
+  * **Start proxy** listens on `0.0.0.0:<port>`. One port serves SOCKS5
+    (username/password, `CONNECT`) and HTTP (`CONNECT` and plain `http://`
+    with `Proxy-Authorization: Basic`, which is removed before forwarding).
+    Wrong logins are answered after one second. An address that sends 10
+    wrong logins within a minute is cut off until that minute has passed,
+    including on connections it opened in advance.
+    A client on this PC itself (`127.0.0.1`) is sent out by normal routing.
+  * **Destinations** follow the Host's rule: public IPv4 only, never this PC
+    or its LAN.
+  * **Sharing:** **Check exit IP** shows this PC's public IP, and **Show
+    login to share** gives the text to send.
+  * **Not offered:** TCP only, so SOCKS5 UDP ASSOCIATE gets reply 7, "not
+    supported". IPv6 destinations get reply 8, which includes apps that
+    resolve names themselves and get an IPv6 address; they need remote DNS
+    (`socks5h://` in curl).
+* **Changed:** the **Proxy server** role is now labelled **Proxy** in the
+  panel, the tray tooltip, messages and the docs. Saved settings keep
+  working (the role is still `proxy` internally). The role choices sit in one
+  row of four.
+* **Fixed:** looking at Host or Host proxy server in the panel no longer
+  switches Local's **Per-app SOCKS5** route back to HTTP.
+
+Verification: 132 Python tests and `test_panel.js` pass on Linux with
+Python 3.12. They include the new `test_host_proxy_server` (16 tests:
+SOCKS5 and HTTP on loopback, logins, the lockout, a client on this PC,
+refusals, settings, a real start, Host started with Local's Per-app route)
+and panel checks for the new role. With
+curl on a Linux server, SOCKS5 (`socks5h://`), HTTP `CONNECT` and plain
+HTTP through the proxy reached real websites, and LAN, this-PC and
+wrong-login requests were refused. **Not tested:** a client on another network
+connecting through Windows Firewall and a router port forward, DPAPI on
+Windows, and the four-column role row in a real window.
+
 ### Local: All programs through the Host, and UDP over UDP (2026-12-16)
 
 **Update both PCs.** The UDP datagram path needs a Host of this version. An

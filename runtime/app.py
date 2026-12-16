@@ -44,8 +44,8 @@ def detect_role(main_ip):
 
 
 async def check_ip(proxy):
-    if not proxy.listener or proxy.role not in ("end", "proxy"):
-        raise ValueError("Start Local or Proxy server first.")
+    if not proxy.listener or proxy.role not in ("end", "proxy", "server"):
+        raise ValueError("Start Local, Proxy or Host proxy server first.")
     if proxy.mode == "all" and proxy.policy.tcp == "block":
         raise ValueError("The HTTPS exit check needs TCP. UDP only is active.")
     host = "api.ipify.org"
@@ -53,7 +53,11 @@ async def check_ip(proxy):
     try:
         async with asyncio.timeout(32):
             try:
-                if proxy.mode == "all" and getattr(proxy.tun, "packet_backend", False):
+                if proxy.role == "server":
+                    # Host proxy server: this PC's own public IP, which others connect to.
+                    import socket
+                    r, w = await asyncio.open_connection(host, 443, family=socket.AF_INET)
+                elif proxy.mode == "all" and getattr(proxy.tun, "packet_backend", False):
                     # Match a normal application, so the check also exercises packet capture.
                     import socket
                     r, w = await asyncio.open_connection(host, 443, family=socket.AF_INET)
@@ -62,8 +66,8 @@ async def check_ip(proxy):
                 # Local connects optimistically, so a Host-side failure shows up here.
                 await w.start_tls(ssl.create_default_context(), server_hostname=host)
             except (OSError, EOFError) as exc:
-                raise ValueError(proxy.last or ("The proxy server" if proxy.role == "proxy" else "The Host")
-                                 + " could not connect to the IP-check service.") from exc
+                who = {"proxy": "The proxy server", "server": "This computer"}.get(proxy.role, "The Host")
+                raise ValueError(proxy.last or who + " could not connect to the IP-check service.") from exc
             await send(w, b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\nAccept: text/plain\r\n\r\n")
             head = (await r.readuntil(b"\r\n\r\n")).decode("ascii", "replace")
             if head.split(" ", 2)[1] != "200":
@@ -126,7 +130,7 @@ class Panel(http.server.ThreadingHTTPServer):
         p = self.proxy
         if path == "/api/downloads":
             if not p.listener or p.role not in ("end", "proxy"):
-                raise ValueError("Start Local or Proxy server first.")
+                raise ValueError("Start Local or Proxy first.")
             return await self.downloads.action(data)
         if path == "/api/programs":
             return {"programs": await asyncio.to_thread(running_programs)}
@@ -134,7 +138,7 @@ class Panel(http.server.ThreadingHTTPServer):
             return await p.configure_traffic(data)
         if path == "/api/socks":
             if not p.listener or p.role not in ("end", "proxy"):
-                raise ValueError("Start Local or Proxy server first.")
+                raise ValueError("Start Local or Proxy first.")
             user, password = p.app_auth
             return {"user": user.decode(), "password": password.decode()}
         if path == "/api/start":
@@ -158,6 +162,12 @@ class Panel(http.server.ThreadingHTTPServer):
                                              data.get("user", ""), data.get("password", ""),
                                              data.get("keep_password", "") == "1", data.get("direct_ips", ""))
             return {**result, "preferred": self.preferred}
+        if path == "/api/host_proxy":
+            result = await p.configure_host_proxy(data.get("port", ""), data.get("user", ""),
+                                                  data.get("password", ""), data.get("keep_password", "") == "1")
+            return {**result, "preferred": self.preferred}
+        if path == "/api/host_login":
+            return p.host_login()
         if path == "/api/stop":
             await self.cancel_start()
             await self.downloads.close()
@@ -253,7 +263,7 @@ def show_error(text):
         print(text, file=sys.stderr)
 
 
-ROLES = {"main": "Host", "end": "Local", "proxy": "Proxy server"}
+ROLES = {"main": "Host", "end": "Local", "proxy": "Proxy", "server": "Host proxy server"}
 ROUTES = {"all": "All programs", "browser": "HTTP", "manual": "SOCKS5", "apps": "SOCKS5 per app"}
 
 
@@ -264,7 +274,9 @@ def tray_status(proxy, panel):
     if proxy.listener is None:
         return "stopped", "Proxy stopped"
     text = "Running as " + ROLES.get(proxy.role, proxy.role)
-    if proxy.role != "main":
+    if proxy.role == "server":
+        text += f" · port {proxy.host_proxy['port']}"
+    elif proxy.role != "main":
         text += " · " + ROUTES.get(proxy.mode, proxy.mode)
     return "running", text
 
