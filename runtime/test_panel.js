@@ -109,7 +109,7 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   assert.equal(nodes.backendBox.hidden,true);
   assert.equal(nodes.transportBox.hidden,true);
   assert.equal(nodes.start.disabled,false);
-  // Looking at Host or Host proxy server, where no Route is shown, keeps Local's choice.
+  // Looking at Host or Host Proxy, where no Route is shown, keeps Local's choice.
   for (const other of ['main','server']) {
     radios.role.value=other;
     vm.runInContext('render()',context);
@@ -296,7 +296,7 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   assert.equal(calls[0].limit,'512');
   assert.equal(calls[1].action,'list');
   assert.equal(nodes.fileUrl.value,'');
-  // Host proxy server: the role hides the other roles' settings, opens the port and login
+  // Host Proxy: the role hides the other roles' settings, opens the port and login
   // editor once with a random port and login, and shows the password only on request.
   const sent=[];
   context.fetch=async (url,options)=>{
@@ -348,7 +348,65 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   assert.equal(nodes.terminal.hidden,true);
   assert.equal(nodes.downloads.hidden,true);
   assert.match(html, /value="proxy">Proxy<small>/);
-  assert.match(html, /value="server">Host proxy server</);
+  assert.match(html, /value="server">Host Proxy</);
+  assert.match(html, /value="client">Local Proxy</);
+  // Local Proxy: Local's routes through another PC's Host Proxy. The editor opens once,
+  // takes the Host Proxy's shared login text, and the ! button explains the app setup.
+  context.fetch=async (url,options)=>{
+    const data=JSON.parse(options.body); sent.push([url,data]);
+    if (url==='/api/local_proxy') state.local_proxy={host:data.host,port:Number(data.port),user:data.user,password_saved:true,direct_ips:[]};
+    return {ok:true,json:async()=>state};
+  };
+  Object.assign(state,{running:false, role:'', preferred:'client', local_proxy:null, packet_system:true, local:'127.0.0.1:1080'});
+  radios.role.value='client'; radios.mode.value='apps';
+  vm.runInContext('trafficDirty=false',context);   // earlier sections left unsaved edits
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.endFields.hidden,false);
+  assert.equal(nodes.serverFields.hidden,true);
+  assert.equal(nodes.proxyView.hidden,true);
+  assert.equal(nodes.inputBox.hidden,true);
+  assert.equal(nodes.addressView.hidden,true);
+  assert.equal(nodes.clientEditor.hidden,false);
+  assert.equal(nodes.start.disabled,true);
+  assert.match(nodes.startReason.textContent,/Save the Host Proxy/);
+  nodes.clientPaste.value='Address: 203.0.113.9\nPort: 24567\nUser name: ubob1234\nPassword: Abc23456789Defghjkmn\nProtocol: SOCKS5 or HTTP';
+  nodes.clientPaste.oninput();
+  assert.deepEqual([nodes.clientHost.value,nodes.clientPort.value,nodes.clientUser.value,nodes.clientPassword.value],
+                   ['203.0.113.9','24567','ubob1234','Abc23456789Defghjkmn']);
+  assert.equal(nodes.clientPaste.value,'');
+  await nodes.saveClient.onclick();
+  const clientSaves=sent.filter(([url])=>url==='/api/local_proxy').map(([,data])=>data);
+  assert.deepEqual(clientSaves[0],{host:'203.0.113.9',port:'24567',user:'ubob1234',password:'Abc23456789Defghjkmn',keep_password:'0',direct_ips:''});
+  assert.equal(nodes.clientEditor.hidden,true);
+  assert.equal(nodes.clientPassword.value,'');
+  assert.equal(nodes.clientAddr.textContent,'203.0.113.9:24567 \u00b7 ubob1234');
+  assert.equal(nodes.start.disabled,false);
+  assert.equal(nodes.modes.hidden,false);
+  assert.equal(nodes.appsChoice.hidden,false);
+  assert.equal(radios.mode.value,'apps');
+  assert.match(nodes.appsHint.textContent,/without a login/);
+  nodes.clientHelp.hidden=true;
+  nodes.clientInfo.setAttribute=function(name,value){this[name]=value;};
+  nodes.clientInfo.onclick();
+  assert.equal(nodes.clientHelp.hidden,false);
+  assert.equal(nodes.clientInfo['aria-expanded'],'true');
+  assert.equal(nodes.clientSocksPort.textContent,'1080');
+  // Looking at Host Proxy, where no Route is shown, keeps Local Proxy's per-app route.
+  radios.role.value='server';
+  await vm.runInContext('render()',context);
+  assert.equal(radios.mode.value,'apps');
+  radios.role.value='client';
+  await vm.runInContext('render()',context);
+  sent.length=0;
+  await nodes.start.onclick();
+  assert.deepEqual(sent.find(([url])=>url==='/api/start')[1],{role:'client',code:'',mode:'apps'});
+  // Running: no SOCKS5 login to show (apps need none), and the Host Proxy can't be edited.
+  Object.assign(state,{running:true, role:'client', mode:'apps'});
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.showSocks.hidden,true);
+  assert.equal(nodes.editClient.disabled,true);
+  assert.equal(nodes.clientHint.hidden,false);
+  assert.equal(nodes.check.hidden,false);
   console.log('Panel status, protocol and routing choices, program picker and cancellation tests passed.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 

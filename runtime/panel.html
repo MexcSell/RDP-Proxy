@@ -8,7 +8,8 @@
 <label><input type="radio" name="role" value="main">Host<small>Shares its connection</small></label>
 <label><input type="radio" name="role" value="end" checked>Local<small>Uses the Host</small></label>
 <label><input type="radio" name="role" value="proxy">Proxy<small>HTTP or SOCKS5</small></label>
-<label><input type="radio" name="role" value="server">Host proxy server<small>Others use this PC</small></label>
+<label><input type="radio" name="role" value="server">Host Proxy<small>Others use this PC</small></label>
+<label><input type="radio" name="role" value="client">Local Proxy<small>Uses a Host Proxy</small></label>
 </div></fieldset>
 <div id="mainFields" hidden><div class="row"><span>Host listener</span><strong id="mainAddr"></strong></div>
 <div id="pairBox" hidden><button class="secondary" id="reveal">Show pairing code</button>
@@ -32,6 +33,26 @@
 <div class="row"><span>Direct IP</span><strong id="proxyDirect"></strong></div>
 <p id="upstreamHealth" hidden></p>
 <div class="address-controls"><button class="secondary" id="editProxy" disabled>Edit proxy</button><small id="proxyHint">Stop the proxy to change it.</small></div></div>
+<div id="clientView" hidden><div class="row"><span>Host Proxy</span><strong id="clientAddr"></strong></div>
+<div class="row"><span>Direct IP</span><strong id="clientDirect"></strong></div>
+<div class="address-controls"><button class="secondary" id="editClient" disabled>Edit Host Proxy</button><button class="secondary info" id="clientInfo" type="button" aria-expanded="false" aria-controls="clientHelp" title="How to use Local Proxy without a login window" aria-label="How to use Local Proxy without a login window">!</button><small id="clientHint">Stop the proxy to change it.</small></div>
+<div id="clientHelp" hidden><strong>Use Local Proxy without a login window</strong>
+<ul><li>Never enter the far PC's address, user name or password in Windows or in an app. A proxy that needs a login is what makes Windows and browsers ask for one. This program logs in for you.</li>
+<li><b>HTTP:</b> click <b>Start proxy</b>. Windows and browsers use this program automatically. Nothing to set.</li>
+<li><b>All programs</b> (run as administrator): every program goes through the Host Proxy, games and calls (UDP) included. Nothing to set.</li>
+<li><b>SOCKS5 · per app:</b> in the app, choose SOCKS5, server <code>127.0.0.1</code>, port <code id="clientSocksPort">1080</code>, and leave the user name and password empty. An app that offers only HTTP: <code>127.0.0.1</code>, port <code>18768</code>. Games and calls need SOCKS5.</li>
+<li>On the far PC, <b>Host Proxy</b> must be running, with its port allowed for TCP and UDP in Windows Firewall and forwarded on its router.</li></ul></div></div>
+<div id="clientEditor" hidden>
+<label for="clientPaste">Paste the text from Show login to share on the far PC (optional)</label>
+<textarea id="clientPaste" rows="2" spellcheck="false" placeholder="Address: … Port: … User name: … Password: …"></textarea>
+<div class="fields two"><div><label for="clientHost">Host Proxy IP or name</label><input type="text" id="clientHost" spellcheck="false" autocomplete="off" maxlength="253" placeholder="203.0.113.5"></div>
+<div><label for="clientPort">Port</label><input type="text" id="clientPort" inputmode="numeric" spellcheck="false" autocomplete="off" maxlength="5" placeholder="1080"></div></div>
+<div class="fields two"><div><label for="clientUser">User name</label><input type="text" id="clientUser" spellcheck="false" autocomplete="off" maxlength="255"></div>
+<div><label for="clientPassword">Password</label><input type="password" id="clientPassword" spellcheck="false" autocomplete="new-password" maxlength="255"></div></div>
+<label for="clientDirectIps">Direct IP (It does not go through the Host Proxy.)</label>
+<textarea id="clientDirectIps" rows="2" spellcheck="false" maxlength="1500" placeholder="Optional · one IPv4 address per line"></textarea>
+<div class="address-controls"><button id="saveClient">Save Host Proxy</button><button class="secondary" id="cancelClient">Cancel</button></div>
+</div>
 <div id="proxyEditor" hidden>
 <div class="fields"><div><label for="proxyKind">Proxy protocol</label><select id="proxyKind" aria-describedby="protocolHelp"><option value="socks5">SOCKS5</option><option value="http">HTTP</option><option value="http_auto">HTTP or SOCKS5</option></select></div>
 <div><label for="proxyHost">Proxy IP or name</label><input type="text" id="proxyHost" spellcheck="false" autocomplete="off" maxlength="253" placeholder="203.0.113.5"></div>
@@ -46,7 +67,7 @@
 <fieldset id="modes"><legend>Route</legend><div class="choices">
 <label><input type="radio" name="mode" value="browser" checked><span id="browserLabel">HTTP</span><small>Changes the Windows browser proxy while active</small></label>
 <label><input type="radio" name="mode" value="manual"><span id="manualLabel">SOCKS5</span><small id="manualHint">Use the local SOCKS5 listener</small></label>
-<label id="appsChoice" hidden><input type="radio" name="mode" value="apps">SOCKS5 · per app<small>No administrator rights. Use Show SOCKS5 login to configure each app</small></label>
+<label id="appsChoice" hidden><input type="radio" name="mode" value="apps">SOCKS5 · per app<small id="appsHint">No administrator rights. Use Show SOCKS5 login to configure each app</small></label>
 </div>
 <small id="legacyRoute" hidden>An older copy is running. Exit the program and reopen it to use SOCKS5.</small>
 </fieldset>
@@ -138,7 +159,8 @@
 <li>Under <b>Proxy</b>, choose <b>Edit proxy</b> to set the protocol, server address, port and login. Choose <b>HTTP or SOCKS5</b> if your server supports both protocols on the same port. Then click <b>Save proxy</b>.</li>
 <li>For all programs, choose <b>Packet routing</b> or <b>Virtual Ethernet</b>, then <b>Start proxy</b>. Stop the proxy to switch methods. Virtual Ethernet adds a persistent TAP adapter for traffic Windows sends there. WinDivert handles the other eligible connections. Neither method edits Windows routes or adapter settings.</li>
 <li>For paired Local, <b>HTTP</b> sets the Windows proxy. <b>All programs</b> (run as administrator) sends every program through the Host. <b>SOCKS5 · per app</b> needs no administrator rights: set up each app using <b>Show SOCKS5 login</b>.</li>
-<li><b>Host proxy server</b> makes this PC a SOCKS5 and HTTP proxy for other people. Set the port and login (or generate one), allow that TCP port inbound in Windows Firewall, forward it on your router, click <b>Start proxy</b> and share <b>Show login to share</b> privately.</li></ol>
+<li><b>Host Proxy</b> makes this PC a SOCKS5 and HTTP proxy for other people. Set the port and login (or generate one), allow that port inbound for TCP and UDP in Windows Firewall, forward it on your router, click <b>Start proxy</b> and share <b>Show login to share</b> privately.</li>
+<li><b>Local Proxy</b> uses another PC's Host Proxy. Under <b>Edit Host Proxy</b>, paste the shared login or type it, save, and click <b>Start proxy</b>. The <b>!</b> button explains how apps use it without asking for a login.</li></ol>
 <p><b>Check exit IP</b> tests the tunnel. For command-line tools, use <b>Open routed terminal</b>. See README.txt for MuMuPlayer.</p>
 </details>
 <footer><span>Closing this tab keeps the proxy running.</span><button id="quit" class="link">Exit program</button></footer>

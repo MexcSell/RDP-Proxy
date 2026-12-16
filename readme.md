@@ -12,8 +12,10 @@ one from a proxy provider (**Proxy** in the panel). See
 [Proxy mode](#proxy-mode).
 
 A PC can also *be* an ordinary SOCKS5 and HTTP proxy server for other people,
-with a port and login you choose (**Host proxy server** in the panel). See
-[Host proxy server](#host-proxy-server).
+with a port and login you choose (**Host Proxy** in the panel). See
+[Host Proxy](#host-proxy). Another PC running this program can use it as
+**Local Proxy**: UDP by encrypted datagrams, a login that never sends the
+password, and no login prompts for local apps. See [Local Proxy](#local-proxy).
 
 Python and the Windows process matcher are bundled. The optional download
 queue uses Node.js 24. The same folder runs on
@@ -155,9 +157,9 @@ Captured IPv4 DNS uses HTTPS through the proxy. Unsupported application UDP
 and new global IPv6 TCP and UDP connections are blocked. ICMP follows
 Windows routes. Stopping the router or losing the helper ends capture.
 
-### Host proxy server
+### Host Proxy
 
-Choose **Host proxy server** → **Edit port and login**. On first use the
+Choose **Host Proxy** → **Edit port and login**. On first use the
 editor opens with a random port (20000 to 49151, below the Windows dynamic
 range that Hyper-V and WSL often reserve) and a random login (user
 `u` + 7 characters, password of 20 characters from an unambiguous
@@ -168,12 +170,13 @@ required: 1 to 255 printable ASCII characters without spaces, no colon in
 the user name, and a password of at least 8 characters. Port 18768 (the
 local helper) is refused.
 
-**Start proxy** listens on all interfaces (`0.0.0.0:<port>`, TCP). The
-first byte selects the protocol:
+**Start proxy** listens on all interfaces (`0.0.0.0:<port>`, TCP). Local
+Proxy's UDP uses the UDP port with the same number, opened on first use on
+the address the client reached. The first byte selects the protocol:
 
 | Client sends | Handling |
 |---|---|
-| SOCKS5 (`0x05`) | Username/password (RFC 1929) only; no-auth clients get `0xFF`. `CONNECT` only; `UDP ASSOCIATE` and `BIND` get reply 7 |
+| SOCKS5 (`0x05`) | Username/password (RFC 1929), or Local Proxy's challenge login (method `0x80`, preferred when offered); no-auth clients get `0xFF`. `CONNECT`, and after a challenge login Local Proxy's datagram association (command `0x83`); `UDP ASSOCIATE` and `BIND` get reply 7 |
 | Anything else | HTTP proxy: `CONNECT host:port` and absolute `http://` requests with `Proxy-Authorization: Basic`. Missing or wrong logins get `407` with `Proxy-Authenticate`. The login header is removed before forwarding |
 
 Wrong logins are answered after one second, and an address with 10 wrong
@@ -197,6 +200,56 @@ and a port forward can't work; the provider has to assign a public IP.
 SOCKS5 clients must send hostnames or IPv4 addresses. An app that resolves
 names itself may send IPv6 and get reply 8: turn on remote DNS
 (`socks5h://` in curl, *Proxy DNS when using SOCKS v5* in Firefox).
+
+### Local Proxy
+
+Local Proxy is Local's counterpart for a Host Proxy: the same routes
+(**HTTP**, **All programs**, **SOCKS5 · per app**), traffic filters and
+downloads, through the far PC's Host Proxy instead of a paired Host. Choose
+**Local Proxy** → **Edit Host Proxy**. Pasting the text from the far PC's
+**Show login to share** fills in the address, port, user name and password.
+**Save Host Proxy** stores them, with Local Proxy's own Direct IPs,
+DPAPI-encrypted in `local-proxy.bin`; the password never returns to the
+panel.
+
+**No login prompts.** Apps never get the far PC's login. They talk to this
+PC's listeners, which need no login for programs of the same Windows user:
+the HTTP proxy on `127.0.0.1:18768` (as in every role) and, in this role,
+the SOCKS5 listener on `127.0.0.1:1080` without authentication (method 0,
+checked with the same process-owner lookup). The **!** button next to
+**Edit Host Proxy** explains the setup in the panel.
+
+**Login and keys.** Local Proxy offers SOCKS5 methods `0x80` and `0x02`.
+A current Host Proxy picks `0x80` and sends a 32-byte nonce; Local Proxy
+answers with the user name, its own nonce and an HMAC proof. HKDF-SHA256
+over the password, salted with both nonces and bound to the user name,
+gives three keys: the client proof key, the server proof key and the
+session's AES-256 datagram key. The Host Proxy answers with its own proof,
+so Local Proxy also detects a server that doesn't know the password. Wrong
+logins count towards the Host Proxy's lockout. An older Host Proxy picks
+`0x02`: TCP still works, the login goes in clear, UDP is refused, and Start
+says so. After the first successful challenge login, `local-proxy.bin`
+records it (`verified`) and Local Proxy offers only `0x80` to that Host
+Proxy, so a server on the path can't downgrade it to the clear login.
+Saving the Host Proxy again clears the mark.
+
+**UDP.** An app's SOCKS5 `UDP ASSOCIATE` (or All programs' UDP) opens a
+logged-in control connection with command `0x83`. The Host Proxy answers
+with its UDP port (the same number as its TCP port, or 0 without one) and an
+8-byte session id. Local Proxy sends the datagrams to the address and port
+it dialed for TCP, so a router that maps an external port to the Host
+Proxy's port must forward it for UDP as well. Datagrams then use the datagram path that Local and Host use: AES-256-GCM
+with per-direction nonces and replay rejection, probes and 10-second
+keepalives through NAT, a 1,400-byte packet cap, and the control connection
+as the fallback (2-byte length frames) until the Host Proxy answers, when
+UDP is blocked, or after 35 seconds without answers. At Start, Local Proxy
+checks this path and adds a note when UDP did not get through.
+
+**Speed.** Logged-in SOCKS5 sessions are prepared after demand (up to
+three, each kept 10 seconds), so a new connection costs one round trip. A
+stalled setup is retried once on a fresh connection within 20 seconds, and
+an address that keeps failing cools down. **Accelerated HTTPS downloads**
+use several range requests through the local HTTP listener.
 
 ## Speed
 
@@ -386,9 +439,10 @@ You supply the server addresses. The Host needs none. On Local,
 | Host IP | None, required on Local | Control panel → **Edit addresses** |
 | Direct IP | None, optional | Control panel → **Edit addresses** (one per line) |
 | Local route | HTTP | Control panel (**HTTP**, **All programs** or **SOCKS5 · per app**), remembered per PC |
-| Windows routing | Packet routing (WinDivert) | **All programs** (Local or Proxy) → **Windows routing** |
+| Windows routing | Packet routing (WinDivert) | **All programs** (Local, Proxy or Local Proxy) → **Windows routing** |
 | Proxy protocol, address, port, user name, password, Direct IP | None | Control panel → **Proxy** → **Edit proxy** |
-| Host proxy server port, user name, password | Random on first use | Control panel → **Host proxy server** → **Edit port and login** |
+| Host Proxy port, user name, password | Random on first use | Control panel → **Host Proxy** → **Edit port and login** |
+| Local Proxy's Host Proxy address, port, user name, password, Direct IP | None | Control panel → **Local Proxy** → **Edit Host Proxy** |
 | Tunnel port | `8443` | `MAIN_PORT` in `runtime/proxy.py` |
 | Local SOCKS5 port | `127.0.0.1:1080` | `LOCAL_PORT` in `runtime/proxy.py` |
 | Local HTTP proxy / PAC port | `127.0.0.1:18768` | `PORT` in `runtime/routing.py` |
@@ -402,7 +456,8 @@ Each PC keeps its state in `%LOCALAPPDATA%\PairedAppProxy\settings\`:
 | `main.bin` | The Host's TLS certificate, private key and access token, encrypted with Windows DPAPI for the current user |
 | `end.bin` | The saved pairing code on Local, also DPAPI-encrypted |
 | `addresses.bin` | The Host IP and Direct IPs you entered, DPAPI-encrypted. An older plain `addresses.json` is converted and deleted at startup. |
-| `host-proxy.bin` | Host proxy server: the port, user name and password other computers use, DPAPI-encrypted. The password reaches the panel only through **Show login to share**. |
+| `host-proxy.bin` | Host Proxy: the port, user name and password other computers use, DPAPI-encrypted. The password reaches the panel only through **Show login to share**. |
+| `local-proxy.bin` | Local Proxy: the far PC's Host Proxy address, port, user name and password, and Local Proxy's Direct IPs, DPAPI-encrypted. The password is never sent back to the panel. |
 | `proxy-server.bin` | The proxy server's type, address, port, user name, password and Direct IPs, DPAPI-encrypted. The password is never sent back to the panel. |
 | `preferences.json` | The last role, route and successful all-program Windows routing choice |
 | `split-routes-backup.json` | The Windows proxy settings from before Start. It is used to restore them after Stop or a crash. |
@@ -443,7 +498,7 @@ pairing code.
   * The HTTP proxy and PAC server (port 18768) look up which process opened
     each connection and refuse it (HTTP 403) unless that process runs as the
     same Windows user (or as LocalSystem).
-* **Host proxy server.** The listener is open to the Internet on the chosen
+* **Host Proxy.** The listener is open to the Internet on the chosen
   port, so the login is mandatory and compared in constant time, with a
   one-second delay after a wrong one and a one-minute cutoff for an address
   after 10 wrong ones. A 20-character random password is the real protection
@@ -452,6 +507,14 @@ pairing code.
   reach only public IPv4 destinations, never this PC or its LAN, as with the
   Host. The listener accepts at most 1024 connections, and setup must finish
   within 12 seconds.
+* **Local Proxy.** The challenge login keeps the password off the wire and
+  authenticates the Host Proxy too. Someone who records a login can still
+  try passwords offline against it, so a long random password matters.
+  UDP datagrams are encrypted and authenticated with a per-login key;
+  while they fall back to the TCP connection they travel unsealed, like the
+  TCP traffic. TCP between the PCs is plain SOCKS5, as in Proxy mode: HTTPS
+  stays encrypted end to end, but the path can see destinations. The local SOCKS5 listener
+  accepts no-login connections only from programs of the same Windows user.
 * **Proxy mode.** The connection to the proxy server is plain SOCKS5
   or HTTP. HTTPS stays encrypted end to end. The provider and anyone on the
   path to the proxy can see destinations and unencrypted proxy logins. The
@@ -489,8 +552,8 @@ runtime\
   window.py                   Control panel window: Edge or Chrome app mode, own profile, bring to front
   tray.py                     Notification-area icon and its menu (Win32 through ctypes)
   split_app.py                SplitProxy: address settings, Route, Windows proxy switching, routed terminal
-  proxy.py                    Host/Local/Proxy/Host proxy server roles, SOCKS5 and HTTP servers, tunnel protocol, warm pool, TCP and UDP relay
-  upstream.py                 Proxy mode: SOCKS5 and HTTP proxy client (login, CONNECT, UDP ASSOCIATE)
+  proxy.py                    Host/Local/Proxy/Host Proxy/Local Proxy roles, SOCKS5 and HTTP servers, tunnel protocol, warm pool, TCP and UDP relay
+  upstream.py                 Proxy and Local Proxy: SOCKS5 and HTTP proxy client (login, challenge login, CONNECT, UDP)
   traffic.py, peer.py         Local policies, socket ownership and private matcher pipes
   native\                     Windows Go source and executable for program selection and matching
   download_panel.py           Starts and controls the authenticated download queue
@@ -571,7 +634,7 @@ Python tests (Python 3.12 or later, with `h11` 0.16 and `cryptography`
 installed). Run them from the `runtime` folder:
 
 ```
-python -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server test_routing_choice test_host_proxy_server
+python -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server test_routing_choice test_host_proxy_server test_local_proxy
 ```
 
 * `test_proxy_server` runs Local against a fake SOCKS5 proxy and a fake HTTP
@@ -588,7 +651,7 @@ python -m unittest test_address_settings test_panel_cancel test_local_access tes
   without a Host UDP port, with UDP blocked, or with a Host from before
   `V`. It checks rejection of tampered, replayed, reflected and wrong-key
   packets.
-* `test_host_proxy_server` runs the Host proxy server on loopback. It covers:
+* `test_host_proxy_server` runs the Host Proxy on loopback. It covers:
   SOCKS5 and HTTP `CONNECT` with the login, plain HTTP forwarding without the
   login header, refusing wrong and missing logins, no-auth and UDP, refusing
   LAN and short hostnames, `400` for malformed requests, the cutoff after
@@ -597,6 +660,15 @@ python -m unittest test_address_settings test_panel_cancel test_local_access tes
   validation, save and reload, keeping the password and `host_login`, a
   real start on a chosen port, and a Host start that keeps Local's Per-app
   SOCKS5 route.
+* `test_local_proxy` runs a Host Proxy and a Local Proxy on loopback: the
+  challenge login (the password never crosses the wire, a wrong one counts
+  towards the lockout, a server without the password is detected), the
+  plain login for other clients, refusing the plain login after a challenge
+  login, UDP to the dialed port, TCP from an app without a login (also when
+  it offers both methods) and the same-user check, the HTTP listener, an
+  excluded IP going direct, UDP switching to sealed datagrams, the fallback
+  to the TCP connection with UDP blocked, an older Host Proxy, and the
+  settings and Start notes.
 * `test_routing_choice` checks the panel's start requests. These include
   Local's All programs route through the packet router with the Host IP
   excluded, TCP only, and the filter rule. They also check Local's per-app
@@ -620,7 +692,7 @@ bundled Windows runtime. It is untested:
 
 ```
 cd runtime
-python.exe -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server test_routing_choice test_host_proxy_server
+python.exe -m unittest test_address_settings test_panel_cancel test_local_access test_tun test_proxy_server test_routing_choice test_host_proxy_server test_local_proxy
 ```
 
 Not covered by automated tests: the WinINet switching, DPAPI encryption, the
@@ -648,11 +720,14 @@ control panel window (`window.py`) and the tray icon (`tray.py`).
 * The tunnel port (8443) can only be changed in code.
 * **HTTP proxies** carry TCP only, and some allow `CONNECT` only to port 443,
   which breaks plain `http://` sites and other ports through them.
-* **Host proxy server** carries TCP only: SOCKS5 UDP is not offered. Its
-  logins travel unencrypted, it refuses IPv6 destinations, and it has no
-  idle timeout for open connections. It has not yet been tested on Windows,
-  through Windows Firewall or a router port forward, or with a client on
-  another network.
+* **Host Proxy** carries UDP only for Local Proxy: other SOCKS5 clients get
+  reply 7 for `UDP ASSOCIATE`. Their logins travel unencrypted, it refuses
+  IPv6 destinations, and it has no idle timeout for open connections.
+* **Local Proxy** needs a Host Proxy of this version for UDP and the
+  challenge login. TCP between the PCs is not encrypted beyond what the
+  apps do themselves (HTTPS).
+* Host Proxy and Local Proxy have not yet been tested on Windows, through
+  Windows Firewall or a router port forward, or between two networks.
 
 See [version.md](version.md) for the version history.
 

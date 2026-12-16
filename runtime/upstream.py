@@ -5,11 +5,17 @@ saved encrypted (see split_app.py). This module speaks the client side of both p
 """
 import asyncio
 import base64
+import hashlib
+import hmac
 import ipaddress
+import secrets
 import socket
 import struct
 import time
 from dataclasses import dataclass
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from windows_egress import open_upstream, AstrillUnavailable
 
@@ -20,6 +26,28 @@ TIMEOUT = 12
 SETUP_BUDGET = 20
 RETRY_AFTER = 8
 HEAD_LIMIT = 16384
+
+# Local Proxy and Host Proxy speak SOCKS5 with two private extensions, used only when both
+# ends are this program. CHALLENGE is a login method: the Host Proxy sends a nonce, Local
+# Proxy answers with its own nonce and a proof derived from the password, and the Host
+# Proxy proves back that it knows the password too. The password never crosses the wire,
+# and the same derivation gives the key for that session's UDP datagrams. DATAGRAMS is a
+# command: a UDP association whose datagrams use the Host Proxy's UDP port (the same
+# number as its TCP port), sealed with that key, with the TCP connection as the fallback.
+CHALLENGE = 0x80
+DATAGRAMS = 0x83
+NONCE = 32
+
+
+def login_keys(password, user, server_nonce, client_nonce):
+    """(client proof key, server proof key, datagram key) for one login."""
+    material = HKDF(algorithm=hashes.SHA256(), length=96, salt=server_nonce + client_nonce,
+                    info=b"PAP Host Proxy 1\0" + user).derive(password)
+    return material[:32], material[32:64], material[64:]
+
+
+def proof(key, label):
+    return hmac.new(key, label, hashlib.sha256).digest()
 
 
 class ProxyRefused(Exception):
@@ -83,6 +111,10 @@ class Upstream:
         self.kind, self.host, self.port = kind, host, port
         self.user, self.password = user, password
         self.ips = list(ips)
+        self.challenge = False   # Local Proxy: log in to a Host Proxy without sending the password
+        self.challenge_only = False  # ...and never fall back to the plain login (once one succeeded)
+        self.legacy = False      # the Host Proxy took the plain login: an older version, without UDP
+        self.verified = False    # a challenge login succeeded
         self.require_astrill = False
         self.stats = {}
         self.dials = 0
@@ -162,6 +194,8 @@ class Upstream:
 
     @property
     def label(self):
+        if self.challenge:
+            return f"Host Proxy {self.host}:{self.port}"
         return f"{describe(self.kind)} proxy {self.host}:{self.port}"
 
     async def resolve(self):
@@ -282,16 +316,38 @@ class Upstream:
                 raise ProxyRefused(1, f"The {self.label} {reason} while {phase} after two attempts.") from exc
 
     async def socks_login(self, reader, writer):
-        methods = b"\x00\x02" if self.user else b"\x00"
+        """Log in. Returns the datagram key after a CHALLENGE login, otherwise None."""
+        if self.challenge:
+            # An older Host Proxy knows only the plain login. Once this Host Proxy has done the
+            # challenge, the plain one isn't offered: nobody on the path can ask for the password.
+            methods = bytes((CHALLENGE,)) if self.challenge_only else bytes((CHALLENGE, 2))
+        else:
+            methods = b"\x00\x02" if self.user else b"\x00"
         await send(writer, b"\x05" + bytes([len(methods)]) + methods)
         ver, method = await reader.readexactly(2)
         if ver != 5:
             raise ProxyRefused(1, f"{self.host}:{self.port} is not a SOCKS5 proxy. Check the proxy type.")
+        if method == CHALLENGE and self.challenge:
+            server_nonce, mine = await reader.readexactly(NONCE), secrets.token_bytes(NONCE)
+            user = self.user.encode()
+            client_key, server_key, datagram_key = login_keys(self.password.encode(), user, server_nonce, mine)
+            await send(writer, b"\x01" + bytes([len(user)]) + user + mine + proof(client_key, b"client"))
+            if (await reader.readexactly(2))[1] != 0:
+                raise ProxyRefused(2, f"The {self.label} rejected the user name or password.")
+            if not hmac.compare_digest(await reader.readexactly(32), proof(server_key, b"server")):
+                raise ProxyRefused(1, f"The {self.label} does not know this password. Check the address and port.")
+            self.legacy, self.verified = False, True
+            return datagram_key
         if method == 2:
+            self.legacy = self.challenge
             user, password = self.user.encode(), self.password.encode()
             await send(writer, b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password)
             if (await reader.readexactly(2))[1] != 0:
                 raise ProxyRefused(2, f"The {self.label} rejected the username or password.")
+        elif method == 0xFF and self.challenge_only:
+            raise ProxyRefused(1, f"The {self.label} no longer offers the secure login it used before. "
+                                  "If that PC now runs an older version, save the Host Proxy again under "
+                                  "Edit Host Proxy to allow its plain login.")
         elif method == 0xFF and not self.user:
             raise ProxyRefused(2, f"The {self.label} needs a username and password.")
         elif method != 0:
@@ -357,6 +413,37 @@ class Upstream:
         if host in ("0.0.0.0", "::"):
             host = writer.get_extra_info("peername")[0]
         return reader, writer, (host, port)
+
+    async def datagram_associate(self):
+        """Local Proxy: a UDP association on the Host Proxy. Returns (control reader,
+        control writer, the Host Proxy's UDP address, session id, key). The session id is
+        empty when the Host Proxy has no UDP port: the datagrams then travel as frames on the
+        control connection, as they also do whenever UDP stops getting through."""
+        if self.legacy:  # known from an earlier login; cleared when a login shows an update
+            raise ProxyRefused(7, f"The {self.label} is an older version without UDP. "
+                                  "Update the program on that PC.", fault=False)
+        reader, writer = await self.dial()
+        try:
+            async with asyncio.timeout(TIMEOUT):
+                key = await self.socks_login(reader, writer)
+                if key is None:
+                    raise ProxyRefused(7, f"The {self.label} is an older version without UDP. "
+                                          "Update the program on that PC.", fault=False)
+                await send(writer, bytes((5, DATAGRAMS, 0, 1)) + bytes(6))
+                _, udp_port = await read_reply(reader, self.label, udp=True)
+                sid = await reader.readexactly(8)
+        except BaseException as exc:
+            writer.close()
+            if isinstance(exc, TimeoutError):
+                raise ProxyRefused(1, f"The {self.label} did not answer in time.") from exc
+            if isinstance(exc, (asyncio.IncompleteReadError, ConnectionError)):
+                raise ProxyRefused(1, f"The {self.label} closed the connection.") from exc
+            raise
+        # The UDP port has the number this connection reached, on the same address: a router
+        # that forwards port X to the Host Proxy's port Y does so for UDP too. The port in the
+        # answer (Y) only says that UDP is available.
+        relay = writer.get_extra_info("peername")[:2]
+        return reader, writer, relay, sid if any(sid) and udp_port else b"", key
 
 
 def address(host, port):

@@ -5,11 +5,11 @@ import os
 import subprocess
 
 from identity import load, save
-from proxy import Proxy, is_local_address
+from proxy import LocalChannel, Proxy, UPSTREAM_ROLES, is_local_address, tune
 from routing import HOST, PORT, WebRoutes
 from upstream import KINDS, ProxyRefused, Upstream, describe, valid_host
 from windows_routes import SavedRoutes
-from windows_egress import route_note
+from windows_egress import route_note, udp_endpoint
 from traffic import TrafficPolicy
 
 # Every route uses the same HTTP listener. Only browser mode installs a PAC. "apps" is
@@ -20,8 +20,11 @@ BACKENDS = ("packet", "ethernet")
 LEGACY_ROUTE = ("The old All programs adapter was removed to protect VPN adapters. All programs now "
                 "uses packet routing: run Open-Proxy.cmd as administrator and choose it again.")
 # This computer: the Host, Local (through the Host), Local through a proxy server ("Proxy"),
-# or a proxy server that other computers use with a login ("Host proxy server").
-ROLES = ("main", "end", "proxy", "server")
+# a proxy server that other computers use with a login ("Host Proxy", role "server"), or
+# Local through another PC's Host Proxy ("Local Proxy", role "client").
+ROLES = ("main", "end", "proxy", "server", "client")
+OLD_HOST_PROXY = ("The far PC runs an older Host Proxy, so the login is sent unencrypted and UDP is "
+                  "unavailable. Update the program there.")
 
 
 class SplitProxy(Proxy):
@@ -80,7 +83,7 @@ class SplitProxy(Proxy):
         except (OSError, ValueError, KeyError, TypeError):
             self.proxy_settings = None
             self.last = "The saved proxy server could not be read. Enter it again under Edit proxy."
-        # Host proxy server: the port and the login other computers use, encrypted for this
+        # Host Proxy: the port and the login other computers use, encrypted for this
         # Windows user because the file holds a password.
         self.host_proxy_file = folder / "host-proxy.bin"
         try:
@@ -89,7 +92,22 @@ class SplitProxy(Proxy):
                 self.host_proxy = self.validate_host_proxy(str(saved["port"]), saved["user"], saved["password"])
         except (OSError, ValueError, KeyError, TypeError):
             self.host_proxy = None
-            self.last = "The saved proxy server login could not be read. Enter it again under Edit port and login."
+            self.last = "The saved Host Proxy login could not be read. Enter it again under Edit port and login."
+        # Local Proxy: the far PC's Host Proxy address and login, and Local Proxy's own Direct
+        # IPs, encrypted for this Windows user because the file holds a password.
+        self.local_proxy_file = folder / "local-proxy.bin"
+        self.local_proxy = None
+        try:
+            if self.local_proxy_file.exists():
+                saved = load(self.local_proxy_file)
+                self.local_proxy = self.validate_local_proxy(
+                    saved["host"], str(saved["port"]), saved["user"], saved["password"],
+                    "\n".join(saved["direct_ips"]))
+                # Set after the first challenge login: the plain login is not offered again.
+                self.local_proxy["verified"] = saved.get("verified") is True
+        except (OSError, ValueError, KeyError, TypeError):
+            self.local_proxy = None
+            self.last = "The saved Host Proxy address could not be read. Enter it again under Edit Host Proxy."
         # The last role and routing method are not secret, so they are kept in plain JSON.
         self.preferences_file = folder / "preferences.json"
         self.preferences = {"role": "", "mode": "browser", "strict": True, "backend": "packet"}
@@ -208,7 +226,7 @@ class SplitProxy(Proxy):
         return {"port": number, "user": user, "password": password}
 
     async def configure_host_proxy(self, port, user, password, keep_password):
-        """Save the Host proxy server's port and login. keep_password keeps the saved
+        """Save the Host Proxy's port and login. keep_password keeps the saved
         password when the field is left empty."""
         async with self.actions:
             if self.listener:
@@ -220,6 +238,41 @@ class SplitProxy(Proxy):
             self.host_proxy = settings
             self.last = ""
             return self.status()
+
+    @classmethod
+    def validate_local_proxy(cls, host, port, user, password, direct_ips):
+        if not user.strip() or not password:
+            raise ValueError("Enter the user name and password that the Host Proxy shows under Show login to share.")
+        settings = cls.validate_proxy("socks5", host, port, user, password, direct_ips)
+        del settings["kind"]
+        return settings
+
+    async def configure_local_proxy(self, host, port, user, password, keep_password, direct_ips):
+        """Save the Host Proxy that Local Proxy uses. keep_password keeps the saved password,
+        which the panel never receives back, while the address and user name stay the same."""
+        async with self.actions:
+            if self.listener:
+                raise ValueError("Stop the proxy before changing the Host Proxy.")
+            saved = self.local_proxy
+            if (keep_password and not password and saved and user.strip() == saved["user"]
+                    and valid_host(host) == saved["host"]):
+                password = saved["password"]
+            settings = self.validate_local_proxy(host, port, user, password, direct_ips)
+            # Saving again, as the message about an older Host Proxy suggests, allows its plain login.
+            settings["verified"] = False
+            save(self.local_proxy_file, {**settings, "direct_ips": list(settings["direct_ips"])})
+            self.local_proxy = settings
+            self.last = ""
+            return self.status()
+
+    def remember_verified(self):
+        """The saved Host Proxy did the challenge login: from now on, only that login."""
+        try:
+            save(self.local_proxy_file, {**self.local_proxy, "verified": True,
+                                         "direct_ips": list(self.local_proxy["direct_ips"])})
+            self.local_proxy["verified"] = True
+        except OSError:
+            pass  # Only a hardening: the plain login stays possible until the next Start.
 
     def host_login(self):
         if not self.host_proxy:
@@ -271,7 +324,7 @@ class SplitProxy(Proxy):
             status["last"] = self.tun.failure
         if self.tun is not None and self.tun.progress:
             status["progress"] = self.tun.progress
-        server = self.proxy_settings
+        server, local = self.proxy_settings, self.local_proxy
         return {**status, "main_ip": self.main_ip, "traffic": self.policy.settings(),
                 "upstream_health": self.upstream.health() if self.upstream else [],
                 "http_cache": {"hits": self.routes.cache.hits, "misses": self.routes.cache.misses,
@@ -284,9 +337,12 @@ class SplitProxy(Proxy):
                 "proxy_server": {"kind": "http_auto" if server.get("socks_fallback") else server["kind"], "host": server["host"], "port": server["port"],
                                  "user": server["user"], "password_saved": bool(server["password"]),
                                  "direct_ips": server["direct_ips"]} if server else None,
-                # The Host proxy server's password is only sent by host_login, on request.
+                # The Host Proxy's password is only sent by host_login, on request.
                 "host_proxy": {"port": self.host_proxy["port"], "user": self.host_proxy["user"],
-                               "password_saved": True} if self.host_proxy else None}
+                               "password_saved": True} if self.host_proxy else None,
+                # Local Proxy's password never goes back to the panel.
+                "local_proxy": {"host": local["host"], "port": local["port"], "user": local["user"],
+                                "password_saved": True, "direct_ips": local["direct_ips"]} if local else None}
 
     async def check_udp(self):
         """All programs mode carries UDP, which a Host older than this version refuses.
@@ -303,6 +359,40 @@ class SplitProxy(Proxy):
         return (f"UDP port {self.main_port} on the Host did not answer, so games and calls use the "
                 f"slower TCP tunnel. Allow UDP {self.main_port} inbound on the Host and forward it "
                 f"on the Host's router, or update the Host.")
+
+    async def local_proxy_udp_note(self):
+        """Local Proxy: (note, whether UDP can use the Host Proxy). UDP works through any
+        current Host Proxy; the note says when it travels the slower way, or not at all."""
+        try:
+            _, writer, relay, sid, key = await self.upstream.datagram_associate()
+        except ProxyRefused as exc:
+            if self.upstream.legacy:
+                return "", False  # Start adds OLD_HOST_PROXY in every route.
+            return str(exc), True
+        except (OSError, EOFError) as exc:
+            return f"UDP could not be checked ({exc}).", True
+        channel = None
+        try:
+            if sid:
+                try:
+                    transport, channel = await udp_endpoint(lambda: LocalChannel(key, sid, relay), relay,
+                                                            self.policy.egress == "astrill")
+                    tune(transport)
+                except OSError:
+                    channel = None
+                if channel is not None and await channel.check(3):
+                    return "", True
+        finally:
+            writer.write(b"\0\0")   # end the association
+            writer.close()
+            if channel is not None:
+                channel.transport.close()
+        port = self.upstream.port
+        if not sid:
+            return (f"The Host Proxy could not open UDP port {port}, so games and calls use the slower "
+                    f"TCP connection."), True
+        return (f"UDP port {port} on the Host Proxy did not answer, so games and calls use the slower "
+                f"TCP connection. Allow UDP {port} inbound on that PC and forward it on its router."), True
 
     async def proxy_udp_note(self):
         """Proxy server mode: say so when games and voice calls can't use UDP."""
@@ -324,7 +414,7 @@ class SplitProxy(Proxy):
         if backend is not None and backend not in BACKENDS:
             raise ValueError("Choose packet routing or virtual Ethernet.")
         if mode == "all":
-            if self.tun is None or self.packet_system and role not in ("proxy", "end"):
+            if self.tun is None or self.packet_system and role not in ("proxy", "end", "client"):
                 raise ValueError(LEGACY_ROUTE)
         elif mode not in MODES:
             raise ValueError("Choose HTTP or SOCKS5.")
@@ -335,12 +425,14 @@ class SplitProxy(Proxy):
             server = self.proxy_settings
             if role == "proxy" and not server:
                 raise ValueError("Enter the proxy server first (Edit proxy).")
+            if role == "client" and not self.local_proxy:
+                raise ValueError("Enter the Host Proxy first (Edit Host Proxy).")
             # Local's second Route uses the same Windows router as Proxy server: the router
             # hands each connection to the local SOCKS5 listener, which forwards it to the Host.
             desktop_route = self.packet_system and (
                 (role == "proxy" and (mode in ("manual", "all") or server["kind"] == "socks5"
                                       or server.get("socks_fallback", False)))
-                or (role == "end" and mode in ("manual", "all")))
+                or (role in ("end", "client") and mode in ("manual", "all")))
             if backend is not None and not desktop_route:
                 raise ValueError("Choose All programs to select a routing method.")
             if desktop_route:
@@ -353,7 +445,7 @@ class SplitProxy(Proxy):
                 if desktop_route and (self.mode != "all" or backend != self.backend):
                     raise ValueError("Stop the proxy before switching routing methods.")
                 return await super().start(role, code)
-            if role in ("end", "proxy") and self.policy_error:
+            if role in ("end", "proxy", "client") and self.policy_error:
                 raise ValueError("Save traffic settings before starting.")
             if desktop_route:
                 policy = self.policy
@@ -371,8 +463,18 @@ class SplitProxy(Proxy):
                 self.upstream.udp_only = mode == "all" and self.policy.tcp == "block"
                 self.upstream.require_astrill = self.policy.egress == "astrill"
                 self.upstream.prepare_tcp = desktop_route and self.policy.tcp == "proxy"
+            elif role == "client":
+                local = self.local_proxy
+                self.upstream = Upstream("socks5", local["host"], local["port"], local["user"], local["password"])
+                self.upstream.challenge = True
+                self.upstream.challenge_only = local.get("verified", False)
+                self.upstream.udp_only = mode == "all" and self.policy.tcp == "block"
+                self.upstream.require_astrill = self.policy.egress == "astrill"
+                # Logged-in sessions wait ready after demand, so a new connection costs one
+                # round trip to the far PC instead of three.
+                self.upstream.prepare_tcp = self.policy.tcp == "proxy"
             try:
-                if role == "proxy":
+                if role in UPSTREAM_ROLES:
                     await self.upstream.resolve()
                 await super().start(role, code)
             except BaseException:
@@ -383,12 +485,17 @@ class SplitProxy(Proxy):
             self.mode, self.strict, self.note = mode, strict, ""
             if desktop_route:
                 self.backend = backend
-            if role in ("end", "proxy"):
+            if role in ("end", "proxy", "client"):
                 try:
-                    if role == "proxy":
-                        # The proxy server has its own Direct IPs.
+                    if role in UPSTREAM_ROLES:
+                        # The proxy server and the Host Proxy have their own Direct IPs.
                         self.local_direct = self.routes.direct_ips
-                        self.routes.direct_ips = self.proxy_settings["direct_ips"]
+                        self.routes.direct_ips = (self.proxy_settings if role == "proxy" else self.local_proxy)["direct_ips"]
+                    udp_ok = True
+                    if role == "client" and mode in ("manual", "all", "apps") and self.policy.udp == "proxy":
+                        self.note, udp_ok = await self.local_proxy_udp_note()
+                        if mode in ("manual", "all") and self.policy.tcp == "block" and not udp_ok:
+                            raise ValueError(self.note or OLD_HOST_PROXY)
                     self.routes.socks_port = self.listener.sockets[0].getsockname()[1]
                     await self.routes.listen()
                     await self.routes.switch(True)
@@ -397,6 +504,9 @@ class SplitProxy(Proxy):
                         if role == "end":
                             if not desktop_route or self.policy.udp == "proxy":
                                 self.note = await self.check_udp()
+                        elif role == "client":
+                            self.check_not_on_this_pc()
+                            self.pin_upstream = True
                         else:
                             self.check_not_on_this_pc()
                             self.pin_upstream = True
@@ -409,6 +519,9 @@ class SplitProxy(Proxy):
                             if role == "end":
                                 # The Host's own address stays outside capture: it carries the tunnel.
                                 servers, udp = [self.main_ip], self.policy.udp == "proxy"
+                            elif role == "client":
+                                # The Host Proxy's addresses carry its TCP and UDP ports.
+                                servers, udp = self.upstream.ips, self.policy.udp == "proxy" and udp_ok
                             else:
                                 servers = self.upstream.ips
                                 udp = self.upstream.kind == "socks5" and self.policy.udp == "proxy" and not self.note
@@ -419,11 +532,15 @@ class SplitProxy(Proxy):
                             servers = self.main_ip if role == "end" else self.upstream.ips
                             await self.tun.start(build_config(servers, self.routes.direct_ips,
                                                               self.routes.socks_port, self.socks_auth, strict=strict,
-                                                              dns_over_https=role == "proxy"),
+                                                              dns_over_https=role in UPSTREAM_ROLES),
                                                  proxy_url=f"http://{HOST}:{self.routes.port}")
                         self.note = " ".join(filter(None, (self.note, self.tun.notice)))
                     elif mode == "browser":
                         self.settings.start()
+                    elif mode == "apps" and role == "client":
+                        self.note = " ".join(filter(None, (self.note, (
+                            f"Set each app’s SOCKS5 proxy to 127.0.0.1:{self.routes.socks_port} or its HTTP and HTTPS "
+                            f"proxy to {HOST}:{self.routes.port}, with no user name or password."))))
                     elif mode == "apps":
                         self.note = (f"Set each app’s SOCKS5 proxy to 127.0.0.1:{self.routes.socks_port} with Show SOCKS5 "
                                      f"login, or its HTTP and HTTPS proxy to {HOST}:{self.routes.port}.")
@@ -431,6 +548,10 @@ class SplitProxy(Proxy):
                         self.note = f"Set the app’s HTTP and HTTPS proxy to {HOST}:{self.routes.port}."
                     endpoints = [self.main_ip] if role == "end" else self.upstream.ips
                     self.note = " ".join(filter(None, (self.note, route_note(endpoints))))
+                    if role == "client" and self.upstream.legacy:
+                        self.note = " ".join(filter(None, (OLD_HOST_PROXY, self.note)))
+                    elif role == "client" and not self.local_proxy.get("verified") and self.upstream.verified:
+                        self.remember_verified()
                 except BaseException:
                     try:
                         self.settings.restore()
@@ -486,8 +607,8 @@ class SplitProxy(Proxy):
         await self.routes.close()
 
     def terminal(self):
-        if not self.listener or self.role not in ("end", "proxy"):
-            raise ValueError("Start Local or Proxy first.")
+        if not self.listener or self.role not in ("end", "proxy", "client"):
+            raise ValueError("Start Local, Proxy or Local Proxy first.")
         env = {k:v for k,v in os.environ.items() if not k.lower().endswith("_proxy")}
         # The local helper already sends direct-connection addresses straight out,
         # so they are left out of the environment that every child program inherits.

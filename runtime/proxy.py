@@ -16,7 +16,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from identity import TLS_NAME, load, make_code, parse_code, save, server_context, server_identity
-from upstream import ProxyRefused, UpstreamUdp, address, SETUP_BUDGET
+from upstream import (CHALLENGE, DATAGRAMS, NONCE, ProxyRefused, UpstreamUdp, address, SETUP_BUDGET,
+                      login_keys, proof)
 from windows_egress import open_upstream, udp_endpoint, AstrillUnavailable
 from traffic import TrafficPolicy
 from peer import check_user
@@ -39,7 +40,10 @@ POOL_MIN, POOL_MAX = 2, 16
 POOL_AGE = 8.0
 POOL_IDLE = 60.0  # Stop keeping warm connections after this long without traffic.
 EMPTY_BIND = b"\x00" * 6
-AUTH_DELAY = 1.0  # Host proxy server: seconds before answering a wrong login, to slow guessing
+AUTH_DELAY = 1.0  # Host Proxy: seconds before answering a wrong login, to slow guessing
+# Roles whose traffic leaves through an upstream.Upstream: Proxy (any SOCKS5 or HTTP proxy)
+# and Local Proxy (a Host Proxy run by this program on another PC).
+UPSTREAM_ROLES = ("proxy", "client")
 AUTH_LIMIT, AUTH_WINDOW = 10, 60.0  # wrong logins per client IP within the window before it is refused
 
 
@@ -74,13 +78,14 @@ def full_hostname(host):
     return host.rstrip(".") + "."
 
 
-async def read_target(reader, udp=False):
+async def read_target(reader, udp=False, datagrams=False):
     """Read a SOCKS5 request. Returns (request bytes, host, port); request[1] is the command:
-    1 CONNECT, or 3 UDP ASSOCIATE when udp=True (then host and port may be zero)."""
+    1 CONNECT, 3 UDP ASSOCIATE when udp=True, or DATAGRAMS when datagrams=True (for both,
+    host and port may be zero)."""
     ver, cmd, reserved, kind = await reader.readexactly(4)
     if ver != 5 or reserved != 0:
         raise Refused(1, "Invalid SOCKS5 request.")
-    if cmd != 1 and not (udp and cmd == 3):
+    if cmd != 1 and not (udp and cmd == 3) and not (datagrams and cmd == DATAGRAMS):
         raise Refused(7, "Only TCP CONNECT and UDP ASSOCIATE are supported.")
     if kind == 1:
         raw = await reader.readexactly(4)
@@ -764,8 +769,8 @@ class Proxy:
         self.token = b""
         self.count = 0
         self.upstream = None                 # proxy server mode: an upstream.Upstream
-        self.host_proxy = None               # Host proxy server: {"port", "user", "password"}
-        self.auth_failures = {}              # Host proxy server: client IP -> times of wrong logins
+        self.host_proxy = None               # Host Proxy: {"port", "user", "password"}
+        self.auth_failures = {}              # Host Proxy: client IP -> times of wrong logins
         self.pin_upstream = False            # All programs: UDP relays must be upstream.ips
         self.meter = Meter()
         self.last = ""
@@ -804,6 +809,8 @@ class Proxy:
                 raise ValueError("Enter the Host IP first (Edit addresses).")
             if role == "proxy" and self.upstream is None:
                 raise ValueError("Enter the proxy server first (Edit proxy).")
+            if role == "client" and self.upstream is None:
+                raise ValueError("Enter the Host Proxy first (Edit Host Proxy).")
             self.last, self.count = "", 0
             self.app_auth = (b"apps", secrets.token_urlsafe(24).encode())
             try:
@@ -827,7 +834,7 @@ class Proxy:
                     _, probe = await self.remote(b"P")
                     probe.close()
                     addr, port, handler = LOCAL_IP, self.local_port, self.serve_end
-                elif role == "proxy":
+                elif role in UPSTREAM_ROLES:
                     try:
                         if not getattr(self.upstream, "udp_only", False):
                             await self.upstream.check()
@@ -841,7 +848,7 @@ class Proxy:
                         raise ValueError("Save the port and login first (Edit port and login).")
                     addr, port, handler = LISTEN_ALL, self.host_proxy["port"], self.serve_public
                 else:
-                    raise ValueError("Choose Host, Local, Proxy or Host proxy server.")
+                    raise ValueError("Choose Host, Local, Proxy, Host Proxy or Local Proxy.")
                 try:
                     tls_options = ({"ssl": self.context, "ssl_handshake_timeout": TIMEOUT,
                                     "ssl_shutdown_timeout": 2} if role == "main" else {})
@@ -1114,7 +1121,7 @@ class Proxy:
         return hmac.compare_digest(user + b"\0" + password, expected)
 
     async def serve_public(self, reader, writer):
-        """Host proxy server: SOCKS5 or HTTP from other computers, with the saved login.
+        """Host Proxy: SOCKS5 or HTTP from other computers, with the saved login.
         Like the Host, it reaches only public IPv4 destinations, never this PC or its LAN,
         and each connection leaves from the address the client connected to."""
         login = self.host_proxy
@@ -1130,33 +1137,81 @@ class Proxy:
             return await self.serve_public_socks(reader, writer, source, login, client)
         return await self.serve_public_http(first, reader, writer, source, login, client)
 
+    async def challenge_login(self, reader, writer, login, client):
+        """Local Proxy's CHALLENGE login (see upstream.py). Returns the session's datagram key,
+        or None when the connection is to end: a wrong login, or an address locked out."""
+        nonce = secrets.token_bytes(NONCE)
+        await send(writer, bytes((5, CHALLENGE)) + nonce)
+        ver, n = await reader.readexactly(2)
+        user = await reader.readexactly(n)
+        theirs, supplied = await reader.readexactly(NONCE), await reader.readexactly(32)
+        if self.locked_out(client):
+            return None  # Checked again here: connections opened in advance get no extra guesses.
+        expected = login["user"].encode()
+        client_key, server_key, key = login_keys(login["password"].encode(), expected, nonce, theirs)
+        same_user = hmac.compare_digest(user, expected)
+        same_proof = hmac.compare_digest(supplied, proof(client_key, b"client"))
+        if ver != 1 or not (same_user and same_proof):
+            self.failed_login(client)
+            await asyncio.sleep(AUTH_DELAY)
+            await send(writer, b"\x01\x01")
+            return None
+        await send(writer, b"\x01\x00" + proof(server_key, b"server"))
+        return key
+
     async def serve_public_socks(self, reader, writer, source, login, client):
-        dest = None
+        dest = channel = None
         try:
             async with asyncio.timeout(TIMEOUT):
                 n = (await reader.readexactly(1))[0]
-                if 2 not in await reader.readexactly(n):
+                methods = await reader.readexactly(n)
+                key = None
+                if CHALLENGE in methods:
+                    # Local Proxy: the password stays off the wire and UDP gets a key.
+                    if (key := await self.challenge_login(reader, writer, login, client)) is None:
+                        return
+                elif 2 in methods:
+                    await send(writer, b"\x05\x02")
+                    ver, n = await reader.readexactly(2)
+                    user = await reader.readexactly(n)
+                    password = await reader.readexactly((await reader.readexactly(1))[0])
+                    if self.locked_out(client):
+                        return  # Checked again here: connections opened in advance get no extra guesses.
+                    if ver != 1 or not self.login_matches(user, password, login):
+                        self.failed_login(client)
+                        await asyncio.sleep(AUTH_DELAY)
+                        await send(writer, b"\x01\x01")
+                        return
+                    await send(writer, b"\x01\x00")
+                else:
                     await send(writer, b"\x05\xff")   # a login is always required
                     return
-                await send(writer, b"\x05\x02")
-                ver, n = await reader.readexactly(2)
-                user = await reader.readexactly(n)
-                password = await reader.readexactly((await reader.readexactly(1))[0])
-                if self.locked_out(client):
-                    return  # Checked again here: connections opened in advance get no extra guesses.
-                if ver != 1 or not self.login_matches(user, password, login):
-                    self.failed_login(client)
-                    await asyncio.sleep(AUTH_DELAY)
-                    await send(writer, b"\x01\x01")
-                    return
-                await send(writer, b"\x01\x00")
                 try:
-                    # TCP CONNECT only: UDP ASSOCIATE is answered "command not supported".
-                    _, host, port = await read_target(reader)
-                    dr, dest = await dial_destination(host, port, source)
+                    # TCP CONNECT, and Local Proxy's DATAGRAMS. Standard UDP ASSOCIATE is
+                    # answered "command not supported".
+                    req, host, port = await read_target(reader, datagrams=key is not None)
+                    if req[1] == 1:
+                        dr, dest = await dial_destination(host, port, source)
                 except Refused as exc:
                     await send(writer, socks_reply(exc.code))
                     return
+                if req[1] == DATAGRAMS:
+                    # The UDP port has the TCP port's number, on the address this connection
+                    # arrived on, so the port forward that brought it can cover UDP too.
+                    # Without it (port 0, no session id) the datagrams travel as TCP frames.
+                    channel, _ = await self.host_channel(writer.get_extra_info("sockname")[0], key)
+            if req[1] == DATAGRAMS:
+                try:
+                    async with asyncio.timeout(TIMEOUT):
+                        udp_port = self.listener.sockets[0].getsockname()[1] if channel else 0
+                        await send(writer, b"\x05\x00\x00\x01" + bytes(4) + struct.pack("!H", udp_port)
+                                   + (channel.sealer.sid if channel else bytes(8)))
+                    self.count += 1
+                    return await relay_udp_host(reader, writer, source, self.meter, channel)
+                finally:
+                    if channel is not None:  # also when the answer above could not be sent
+                        self.channels.pop(channel.sealer.sid, None)
+            async with asyncio.timeout(TIMEOUT):
                 await send(writer, socks_reply(0))
             self.count += 1
             # Like the Host: up is what this PC sends to the client, down what it receives.
@@ -1230,10 +1285,10 @@ class Proxy:
                 if asyncio.current_task().cancelling():
                     abort(dest)
 
-    async def host_channel(self, source):
+    async def host_channel(self, source, key=None):
         """A datagram path on the UDP port with the tunnel's TCP port number, on the address
         the tunnel arrived on, so a port forward of TCP and UDP 8443 covers both. (None, b"")
-        when that UDP port can't be opened."""
+        when that UDP port can't be opened. key: a fresh one unless the login gave one."""
         async with self.udp_gate:
             port = self.udp_ports.get(source)
             if port is None or port.transport.is_closing():
@@ -1245,7 +1300,7 @@ class Proxy:
                     return None, b""
                 tune(transport)
                 self.udp_ports[source] = port
-        key, sid = secrets.token_bytes(32), secrets.token_bytes(8)
+        key, sid = key or secrets.token_bytes(32), secrets.token_bytes(8)
         while sid in self.channels:
             sid = secrets.token_bytes(8)
         channel = self.channels[sid] = HostChannel(port, key, sid)
@@ -1288,14 +1343,14 @@ class Proxy:
         self.connections.add(task)
         remote = None
         try:
-            async with asyncio.timeout(SETUP_BUDGET + 3 if self.role == "proxy" else TIMEOUT):
+            async with asyncio.timeout(SETUP_BUDGET + 3 if self.role in UPSTREAM_ROLES else TIMEOUT):
                 target = address(host, port)
                 if target[0] == 3 and not full_hostname(target[2:-2].decode("ascii")):
                     raise ValueError("Invalid hostname")
                 paired = self.role == "end"
                 if paired:
                     rr, remote = await self.remote(b"T", b"\x05\x01\x00" + target, wait=False)
-                elif self.role == "proxy":
+                elif self.role in UPSTREAM_ROLES:
                     rr, remote = await self.upstream.connect(host, port)
                 else:
                     raise ConnectionError("Proxy is stopped")
@@ -1338,20 +1393,28 @@ class Proxy:
                 ver, n = await reader.readexactly(2)
                 if ver != 5:
                     return
-                if 2 not in await reader.readexactly(n):
+                methods = await reader.readexactly(n)
+                # Local Proxy: apps of this Windows user need no login, as on the HTTP listener,
+                # so no app asks for one, even an app that also offers a login. The traffic
+                # filters still apply. This program's own clients offer only the login.
+                if self.role == "client" and 0 in methods and await check_user(writer):
+                    await send(writer, b"\x05\x00")
+                    app = True
+                elif 2 in methods:
+                    await send(writer, b"\x05\x02")
+                    ver, n = await reader.readexactly(2)
+                    user = await reader.readexactly(n)
+                    password = await reader.readexactly((await reader.readexactly(1))[0])
+                    expected = self.socks_auth[0] + b"\0" + self.socks_auth[1]
+                    supplied = user + b"\0" + password
+                    app = hmac.compare_digest(supplied, b"\0".join(self.app_auth))
+                    if ver != 1 or not (hmac.compare_digest(supplied, expected) or (app and await check_user(writer))):
+                        await send(writer, b"\x01\x01")
+                        return
+                    await send(writer, b"\x01\x00")
+                else:
                     await send(writer, b"\x05\xff")
                     return
-                await send(writer, b"\x05\x02")
-                ver, n = await reader.readexactly(2)
-                user = await reader.readexactly(n)
-                password = await reader.readexactly((await reader.readexactly(1))[0])
-                expected = self.socks_auth[0] + b"\0" + self.socks_auth[1]
-                supplied = user + b"\0" + password
-                app = hmac.compare_digest(supplied, b"\0".join(self.app_auth))
-                if ver != 1 or not (hmac.compare_digest(supplied, expected) or (app and await check_user(writer))):
-                    await send(writer, b"\x01\x01")
-                    return
-                await send(writer, b"\x01\x00")
                 # Optimistic connect: tell the application it is connected as soon as the
                 # request is on its way, so its first data (a TLS ClientHello, say) travels
                 # with it. If the Host then refuses, the application sees the connection close.
@@ -1382,6 +1445,22 @@ class Proxy:
                                 # datagrams to another relay address would loop back here.
                                 raise ProxyRefused(7, "The proxy's UDP relay is at another address, "
                                                       "which All programs mode can't use.", fault=False)
+                            _, udp = await asyncio.get_running_loop().create_datagram_endpoint(
+                                lambda: LocalUdp(policy, path), local_addr=(LOCAL_IP, 0), family=socket.AF_INET)
+                        else:
+                            rr, remote = await self.upstream.connect(host, port)
+                    elif self.role == "client":
+                        if req[1] == 3:
+                            # Local Proxy: sealed datagrams to the Host Proxy's UDP port, with
+                            # the control connection carrying them whenever UDP doesn't get through.
+                            rr, remote, far, sid, key = await self.upstream.datagram_associate()
+                            if sid:
+                                try:
+                                    transport, channel = await udp_endpoint(
+                                        lambda: LocalChannel(key, sid, far), far, self.policy.egress == "astrill")
+                                    tune(transport)
+                                except OSError:
+                                    channel = None
                             _, udp = await asyncio.get_running_loop().create_datagram_endpoint(
                                 lambda: LocalUdp(policy, path), local_addr=(LOCAL_IP, 0), family=socket.AF_INET)
                         else:
@@ -1421,7 +1500,10 @@ class Proxy:
                                              self.policy.egress == "astrill")
                 else:
                     await pipe(reader, writer, rr, remote, self.meter, self.upstream)
+            elif self.role == "client" and not udp:
+                await pipe(reader, writer, rr, remote, self.meter, self.upstream)
             elif udp:
+                # Local through the Host, and Local Proxy: the same frames and datagram path.
                 await relay_udp_local(reader, udp, rr, remote, self.meter, channel)
             else:
                 await relay(reader, writer, rr, remote, confirm=self.confirm, meter=self.meter)

@@ -7,6 +7,53 @@ the version number.
 
 ## Unreleased
 
+### Local Proxy role; Host proxy server renamed Host Proxy
+
+**Update both PCs** to use UDP and the new login: Local Proxy still carries
+TCP through the previous Host Proxy, without UDP and with the login sent in
+clear, and says so at Start.
+
+* **Added: Local Proxy**, a fifth choice under *This computer*. It uses
+  another PC's Host Proxy with Local's routes (HTTP, All programs, SOCKS5 ·
+  per app), Direct IPs, the Program and IP filters, Check exit IP and the
+  accelerated downloads.
+  * **Settings:** **Edit Host Proxy** takes the far PC's address, port,
+    user name and password, or the pasted **Show login to share** text, and
+    saves them DPAPI-encrypted in `local-proxy.bin`.
+  * **No login window:** apps use this PC's listeners, which need no login
+    for programs of the same Windows user, including SOCKS5 on
+    `127.0.0.1:1080` in this role. A **!** button explains the app setup.
+  * **Login:** a private SOCKS5 method (`0x80`) proves the password with
+    HMAC over two nonces instead of sending it, and the Host Proxy proves it
+    back. It also derives the key for that session's UDP. After it works
+    once, the clear login is never offered to that Host Proxy again.
+  * **UDP:** a private command (`0x83`) carries app UDP as AES-256-GCM
+    datagrams on the Host Proxy's port number, with replay protection, NAT
+    keepalives and a 1,400-byte cap, falling back to the TCP control
+    connection when UDP is blocked or stops answering. Datagrams go to the
+    port that TCP dialed, so router port mappings work. Start notes when UDP
+    did not get through.
+  * **Speed:** prepared, logged-in SOCKS5 sessions make a new connection
+    one round trip; stalled setups are retried once within 20 seconds.
+* **Host Proxy** accepts the new login and datagram command next to the
+  standard ones. Its UDP port (same number as the TCP port) is opened on
+  first use; forward the port for TCP and UDP. Ordinary SOCKS5 clients still
+  get reply 7 for `UDP ASSOCIATE`.
+* **Changed:** **Host proxy server** is now labelled **Host Proxy** in the
+  panel, tray, messages and docs. The internal role stays `server`; the new
+  role is `client`. The role choices sit in one row of five, and the Host
+  Proxy's share text mentions Local Proxy.
+
+Verification: 149 Python tests and `test_panel.js` pass on Linux with
+Python 3.12. They include the new `test_local_proxy` (17 tests: the login
+and its downgrade protection, TCP, HTTP and UDP through a Host Proxy on
+loopback, the IP filter, datagrams and the TCP fallback, an older Host
+Proxy, settings and Start notes) and panel checks for the new role. On a Linux server, a Local Proxy reached real websites
+through a Host Proxy with no login on the local SOCKS5 port, and a DNS query
+went over the sealed UDP path. **Not tested:** Windows, Windows Firewall,
+a router port forward, two different networks, and the five-column role
+row in a real window.
+
 ### Host proxy server role; Proxy server renamed Proxy
 
 * **Added: Host proxy server**, a fourth choice under *This computer*. It

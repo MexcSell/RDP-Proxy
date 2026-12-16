@@ -1,4 +1,4 @@
-"""Host proxy server: this PC as a SOCKS5 and HTTP proxy for other computers, with a login."""
+"""Host Proxy: this PC as a SOCKS5 and HTTP proxy for other computers, with a login."""
 import asyncio
 import base64
 import json
@@ -260,20 +260,20 @@ class HostProxySettingsTest(unittest.IsolatedAsyncioTestCase):
         status = await self.api("/api/start", {"role": "server", "mode": "apps"})
         self.assertEqual((status["role"], status["running"]), ("server", True))
         self.assertEqual(self.proxy.listener.sockets[0].getsockname(), ("0.0.0.0", port))
-        self.assertEqual(tray_status(self.proxy, self.panel), ("running", f"Running as Host proxy server · port {port}"))
+        self.assertEqual(tray_status(self.proxy, self.panel), ("running", f"Running as Host Proxy · port {port}"))
         r, w = await asyncio.open_connection("127.0.0.1", port)
         await send(w, b"\x05\x01\x02\x01\x05alice\x0bs3cret-pass")
         self.assertEqual(await asyncio.wait_for(r.readexactly(4), 5), b"\x05\x02\x01\x00")
         w.close()
         with self.assertRaisesRegex(ValueError, "Stop the proxy"):
             await self.api("/api/host_proxy", {"port": "1080", "user": "x", "password": "long-password"})
-        with self.assertRaisesRegex(ValueError, "Start Local or Proxy first"):
+        with self.assertRaisesRegex(ValueError, "Start Local, Proxy or Local Proxy first"):
             await self.api("/api/socks", {})
         await self.proxy.stop()
         self.assertEqual(self.proxy.preferences["role"], "server")
 
     async def test_host_roles_start_with_locals_route_and_keep_it(self):
-        # The panel keeps Local's Per-app SOCKS5 choice while Host or Host proxy server is shown,
+        # The panel keeps Local's Per-app SOCKS5 choice while Host or Host Proxy is shown,
         # so their Start sends mode "apps". It must start them and leave Local's route alone.
         self.proxy.remember(mode="apps")
         self.proxy.main_port = 0

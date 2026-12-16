@@ -6,17 +6,19 @@ the same version. An active older copy owns the shared ports and launcher
 lock. Opening another copy may bring up the older panel. Schedule the
 changeover separately if the old version is carrying live traffic.
 
-Four choices under "This computer":
+Five choices under "This computer":
   Host           shares its Internet connection. It needs no address
                  settings.
   Local          uses the Host's connection. You enter the Host IP here.
   Proxy          uses a SOCKS5 or HTTP proxy server instead of a Host. You
                  enter the proxy's address, port, user name and password.
                  See PROXY below.
-  Host proxy server
-                 makes this PC an ordinary SOCKS5 and HTTP proxy that other
+  Host Proxy     makes this PC an ordinary SOCKS5 and HTTP proxy that other
                  people use with your IP, a port and a login. They don't
-                 need this program. See HOST PROXY SERVER below.
+                 need this program. See HOST PROXY below.
+  Local Proxy    uses another PC's Host Proxy, faster than an ordinary proxy
+                 app: games and calls (UDP) go over UDP, and apps on this PC
+                 never ask for a login. See LOCAL PROXY below.
 
 FIRST USE
 
@@ -295,18 +297,21 @@ For automatic startup, the optional --start-proxy argument to runtime/app.py
 starts the saved proxy in All programs mode with the remembered Windows
 routing choice when launching a new copy.
 
-HOST PROXY SERVER
+HOST PROXY
 
 Use this role to let someone far away use this PC's Internet connection
-from any app that supports a SOCKS5 or HTTP proxy.
+from any app that supports a SOCKS5 or HTTP proxy, or from Local Proxy in
+this program.
 
-1. Choose Host proxy server. On first use the editor opens with a random
+1. Choose Host Proxy. On first use the editor opens with a random
    port and a random login. Change them if you like: Generate random login
    and Random port make new ones. Click Save port and login.
-2. Allow that TCP port inbound: in Windows Defender Firewall with Advanced
-   Security, create an inbound TCP rule for the port, ideally limited to
-   the other person's public IP under Scope. If a router is in front of
-   this PC, forward the TCP port to it.
+2. Allow that port inbound: in Windows Defender Firewall with Advanced
+   Security, create an inbound rule for the port, for TCP and for UDP,
+   ideally limited to the other person's public IP under Scope. If a router
+   is in front of this PC, forward the port to it for TCP and UDP. UDP is
+   used only by Local Proxy; without it, Local Proxy still works, slower
+   for games and calls.
 3. Click Start proxy, then Check exit IP: it shows this PC's public IPv4
    address. Click Show login to share and send the address, port, user name
    and password privately. In their app they choose SOCKS5 (or HTTP) and
@@ -317,14 +322,15 @@ one-second delay, and an address that gets the login wrong 10 times in a
 minute is cut off for the rest of that minute. A long random password is
 what really keeps guessers out. The proxy reaches only public IPv4 Internet
 addresses, never this PC or your LAN. It carries TCP: websites, HTTPS and
-most apps. SOCKS5 UDP (used by some games and voice calls) is not offered.
-Sites see this PC's public IP.
+most apps. Ordinary SOCKS5 apps can't send UDP (some games and voice calls)
+through it; Local Proxy can. Sites see this PC's public IP.
 
 SOCKS5 and HTTP proxies send the login without encryption. HTTPS pages stay
 encrypted, but anyone on the network path can see the login and which sites
 are visited. Generate a new login if it may have leaked, and stop the proxy
 when it is not needed. This PC runs one role at a time: while it is a Host
-proxy server it is not a Host or Local.
+Proxy it is not a Host or Local. Local Proxy of this version never sends
+the password: it proves it knows it instead.
 
 If it does not work:
 * To test on this PC, use 127.0.0.1 or this PC's LAN IP as the address.
@@ -338,6 +344,54 @@ If it does not work:
 * Some apps look up website names themselves and send an IPv6 address,
   which this proxy refuses. Turn on remote DNS in the app (in Firefox:
   Proxy DNS when using SOCKS v5; in curl: socks5h://).
+
+LOCAL PROXY
+
+Use this role on the PC that uses a far PC's Host Proxy. Both PCs need this
+version of the program.
+
+1. On the far PC, start Host Proxy and send yourself the text from Show
+   login to share.
+2. Here, choose Local Proxy. The editor opens: paste that text into the
+   first box, and the address, port, user name and password fill in. If the
+   address is missing, ask for the far PC's public IP (Check exit IP shows
+   it there). Add Direct IPs if some addresses should stay on this PC's own
+   connection. Click Save Host Proxy.
+3. Choose a Route and click Start proxy:
+   HTTP            Windows and browsers use the far PC. Nothing to set.
+   All programs    (run as administrator) every program, games and calls
+                   included. Nothing to set.
+   SOCKS5 per app  no administrator rights. In each app choose SOCKS5,
+                   server 127.0.0.1, port 1080, with the user name and
+                   password left empty (HTTP only: 127.0.0.1, port 18768).
+
+No login window: the ! button next to Edit Host Proxy explains this. Never
+enter the far PC's address, user name or password in Windows or in an app.
+A proxy that needs a login is what makes Windows and browsers ask for it.
+This program logs in for you, and apps only talk to this program on
+127.0.0.1, which needs no login for programs of your Windows user.
+
+Speed and poor connections:
+* Games, calls and other UDP go to the far PC as encrypted UDP packets on
+  the Host Proxy's port. If UDP is blocked or stops getting through, they
+  continue inside the TCP connection and switch back when UDP answers again.
+  Start shows a note when UDP did not get through.
+* Logged-in connections wait ready, so a new connection costs one round
+  trip to the far PC instead of three. A failed connection is retried once
+  on a fresh connection; the app is never left waiting more than 20
+  seconds.
+* Accelerated HTTPS downloads (below the panel) fetch large files over
+  several connections at once.
+
+The Program filter and IP filter (under TCP, UDP and traffic filters) work
+as with Proxy. For All programs, set both to All.
+
+An older Host Proxy still works for websites, but it gets the login
+unencrypted and carries no UDP. Start says so; update the far PC. Once the
+secure login has worked with a saved Host Proxy, Local Proxy refuses to
+send the login unencrypted to that address, so a fake server can't ask for
+it. If the far PC really went back to an older version, save the Host Proxy
+again under Edit Host Proxy.
 
 CHANGING ADDRESSES
 
