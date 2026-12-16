@@ -2,7 +2,9 @@ START / STOP PROXY     Windows 10 or 11, x64
 
 Extract the ZIP and double-click Open-Proxy.cmd. Python is included.
 Use the same ZIP on both PCs, and update both: the Host and Local must run
-the same version. Exit an older copy first so the new one can use its ports.
+the same version. An active older copy owns the shared ports and launcher
+lock. Opening another copy may bring up the older panel. Schedule the
+changeover separately if the old version is carrying live traffic.
 
 Three choices under "This computer":
   Host           shares its Internet connection. It needs no address
@@ -14,7 +16,11 @@ Three choices under "This computer":
 
 FIRST USE
 
-No addresses are built into the program. Below, <Host IP> means the Host's
+If the panel warns that PairedAppProxy already carries the upstream
+connection, the proxy is adding another hop. The warning is read-only.
+The app leaves VPN connections under VPN control and keeps adapters installed.
+
+You supply the server addresses. Below, <Host IP> means the Host's
 public IPv4 address and <Direct IP> means an address you want Local to reach
 over its own connection. You enter both yourself, on Local only.
 
@@ -37,8 +43,8 @@ Advanced Security, create an inbound Custom TCP rule with local port 8443
 and that remote IP under Scope. If a router is in front of the Host, forward
 TCP 8443 to the Host. The Host listens on all of its network interfaces.
 Local initiates the connection. Ports 1080 and 18768 on Local stay on its
-loopback interface. Port 1080 is used only by the program itself, with a
-password that changes at every launch. Port 18768 accepts only programs
+loopback interface. Port 1080 accepts authenticated SOCKS5 clients.
+The app password changes at each Start. Port 18768 accepts only programs
 running as the same Windows user. Keep both computers awake while using
 the connection.
 
@@ -56,7 +62,7 @@ taskbar.
 
 ROUTE: CHOOSE ONE ON LOCAL
 
-Edge & Chrome
+HTTP
   Switches the current user's Windows proxy setting. Browsers and other
   programs that use it go through the Host; everything else stays on
   Local's own connection. No administrator rights are needed.
@@ -65,87 +71,83 @@ Edge & Chrome
   http(s)://<Direct IP> on any port     Direct from Local
   Other URL schemes, SSH, UDP, ping     Local's own connection
 
-All programs
-  Every program on Local goes through the Host, including UDP (games, voice
-  calls, DNS). Windows shows an administrator prompt at every Start, because
-  this mode creates a virtual network adapter (sing-box with Wintun).
-  Stop or Exit program turns the mode off. The adapter is never deleted: it
-  stays as a hidden device and is used again at the next Start (not yet
-  verified on Windows).
-  If runtime\sing-box\sing-box.exe is missing or wrong (for example in a
-  copy downloaded from GitHub without Git LFS), the first Start downloads
-  it (about 32 MB) through the Host and checks it before use.
+SOCKS5
+  Start the proxy and set the HTTP and HTTPS proxy in each compatible app
+  to 127.0.0.1, port 18768. Open routed terminal sets these options for
+  command-line tools. Other programs follow Windows routing unless you
+  configure them to use SOCKS5. After Stop the HTTP helper normally goes
+  direct. Block TCP and Require Astrill keep the stopped helper blocked.
 
-  TCP and UDP to Internet addresses     Through the Host
-  <Direct IP>, the Host IP itself       Local's own connection
-  LAN addresses (10.x, 172.16-31.x,
-  192.168.x, 169.254.x, 100.64-127.x)   Local's own connection
-  Name lookups (DNS)                    Through the Host (to 1.1.1.1) *
-  ping                                  Local's own connection
-  HTTP/3 (QUIC)                         Refused, so browsers use HTTPS over
-                                        TCP, which the tunnel carries better
-  IPv6                                  Blocked, so programs use IPv4 *
+  Both routes leave network adapters under Windows and VPN control. With
+  Astrill connected, the proxy uses its interface for destinations Windows
+  routes through Astrill. SOCKS5 leaves the Windows proxy setting alone.
 
-  * With Strict routing on (the default). Designed this way but not yet
-    verified on Windows. On the first run, open a DNS leak test and an IPv6
-    test site to confirm.
+  See PROXY SERVER for all-program routing.
 
-  Strict routing (a check box under Route, All programs only)
-    On:  Windows blocks name lookups that bypass the adapter, and IPv6 is
-         blocked, so nothing leaks past the Host. Some programs that run
-         their own network engine, such as VirtualBox-based emulators like
-         MuMu Player, may lose their network.
-    Off: such programs can look up names again, but Windows may send some
-         lookups, and all IPv6 traffic, over Local's own connection.
-    The choice is remembered.
+TCP, UDP AND TRAFFIC FILTERS
 
-  Other VPN programs (Astrill and others): this program never deletes a
-  network adapter. All programs mode uses the Wintun driver inside
-  sing-box, and Wintun deletes other programs' Wintun adapters that are
-  disabled or hidden whenever an adapter is created or closed. So:
-  - Start checks first. If another program's Wintun adapter is disabled,
-    Start is refused and names it. Enable it (Device Manager > Network
-    adapters) or connect that VPN, then Start again, or use Edge & Chrome.
-  - Stop and Exit program never let Wintun close the adapter, so nothing
-    is swept away at the end.
-  - If an adapter disappears anyway, the panel names it after Start or
-    Stop.
-  - Not avoidable: creating the adapter at Start still removes other
-    programs' hidden Wintun adapters (ones Device Manager shows only under
-    View > Show hidden devices). If that VPN needs it, use Edge & Chrome.
-  None of this has been verified on Windows yet.
+  Stop the proxy to edit the filters. Choose Proxy, Direct or Block for
+  each protocol. Press ... to choose running programs, then Use selection.
+  Select an IP filter and enter literal IPv4 addresses or CIDR ranges.
+  Save traffic settings before starting. With Proxy selected, traffic
+  outside either filter goes direct. Hostnames do not match IP ranges.
+  For Proxy server with All programs, leave both filters set to All.
+  See PROXY SERVER below for the available traffic choices.
 
-Enter the literal IP in the app or URL for a Direct IP rule. A hostname that
-resolves to the same IP has its own routing decision. The tunnel supports
-public IPv4 destinations; the Host refuses LAN addresses on its own side.
+  For SOCKS5, start Local or Proxy server, then use Show SOCKS5 login.
+  Configure the client with 127.0.0.1 port 1080 and the displayed login.
+  UDP requires SOCKS5 UDP ASSOCIATE and a compatible upstream or Host.
+  An HTTP proxy has no UDP relay.
+
+  Require Astrill VPN blocks upstream connections unless Windows selects
+  the Astrill VPN interface. Direct traffic still follows Windows routing.
+  Astrill itself manages the VPN session. The separate administrator
+  script Ensure-AstrillAdapter.ps1 checks for an existing device before
+  creating a missing one with the signed Astrill utility. Use -CheckOnly
+  to inspect the inventory. It does not start the VPN or change routes.
+
+  See services/README.md for the optional multi-user download service,
+  dashboard, PostgreSQL, Redis and monitoring deployment.
+
+ACCELERATED HTTPS DOWNLOADS
+
+  With a working proxy, expand Accelerated HTTPS downloads. Use a public
+  file URL, set priority and optional SHA-256, and click Download. The
+  optional limit accepts 64 to 976562 KiB/s or zero for unlimited.
+  Open folder shows completed files. Match the job ID to the filename.
+  Downloads use Node.js 24 in Program Files and local port 18769.
+  If the program filter is on, allow node.exe through the proxy. A
+  download cannot use a direct route. Use public URLs because the job
+  database stores URLs locally in clear text.
+  Exit an older running copy before opening the updated launcher.
+
+On Local, enter the literal IP in the app or URL for a Direct IP rule.
+A hostname that resolves to the same IP has its own routing decision.
+The Host accepts only public IPv4 destinations.
 A separately configured VPN may have its own rules.
 
-In Edge & Chrome mode, Firefox needs "Use system proxy settings" if you set
+For Local's HTTP route, Firefox needs "Use system proxy settings" if you set
 a manual proxy before. For curl or other command-line tools, press Open
 routed terminal on Local and enter commands in that new Command Prompt.
-Pre-existing terminals keep their environments. In All programs mode every
-terminal is already routed.
+Pre-existing terminals keep their environments.
 
 STOP AND QUICK CHECK
 
-Stop restores Local's previous network settings. In Edge & Chrome mode, a
-previously configured company proxy or automatic script resumes. Start a new
-request after switching. If the program closed unexpectedly while running,
-reopen Open-Proxy.cmd: it restores the Windows proxy setting, and an All
-programs mode ends as soon as the program is gone (its adapter stays,
-hidden, for the next Start).
+In Local's HTTP mode or Proxy server's Browsers mode, Stop restores the
+previous Windows browser proxy setting. Make a fresh request after
+switching. If the app closed unexpectedly while running, reopen
+Open-Proxy.cmd to restore the saved browser settings.
 
-With Start on, open https://api.ipify.org in Edge or Chrome. It should show
-the Host's public exit IP. The Check exit IP button checks the tunnel
-separately. For a direct exception, make a new request to the literal
+With Local's HTTP route running, open https://api.ipify.org in Edge or
+Chrome. It should show the Host's public exit IP. Check exit IP checks
+the tunnel separately. For a direct exception, make a new request to the literal
 <Direct IP>. If its server logs are available, they should show Local's
 public exit IP. The website must have a valid TLS certificate for an HTTPS
 request to that IP to succeed.
 
 SPEED
 
-A new connection now starts in about one network round trip between Local
-and the Host (it was about five). Download speed through the tunnel is
+For a paired Host and Local, download speed through the tunnel is
 capped by the Host's UPLOAD speed and by the distance between the two PCs:
 a page that Local downloads is uploaded by the Host. A home connection with
 20 Mbit/s upload gives Local at most about 20 Mbit/s, whatever this program
@@ -155,13 +157,7 @@ ping the Host IP from Local.
 
 OPTIONAL FOR MUMUPLAYER ON LOCAL
 
-In All programs mode MuMu's traffic should go through the Host with
-everything else, but this is untested. If MuMu has no network there, turn
-Strict routing off (see above; also untested for MuMu). If MuMu shows
-Local's own IP, check that MuMu's network bridging is off: in bridge mode
-MuMu bypasses Windows routing, and no setting of this program can catch it.
-
-In Edge & Chrome mode, Android uses its own Wi-Fi proxy settings. Start the
+Android uses its own Wi-Fi proxy settings. Start the
 program on Local. In MuMu's Android settings, edit the connected Wi-Fi
 network, expand Advanced options, then select Proxy Auto-Config and enter
   http://10.0.2.2:18768/mumu.pac
@@ -193,41 +189,75 @@ References
 Chromium proxy support: https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md
 Android system proxy: https://developer.android.com/studio/run/emulator-networking-proxy
 WinINet connection options: https://learn.microsoft.com/windows/win32/wininet/setting-and-retrieving-internet-options
-sing-box (All programs mode): https://github.com/SagerNet/sing-box
 
 PROXY SERVER
 
-Use this instead of a Host when you have a SOCKS5 or HTTP proxy server
-(for example from a proxy provider). No Host PC and no pairing code are
-needed.
+Use this role with a proxy provider. You need the server address, port
+and any login the provider supplied. No Host PC or pairing code is needed.
 
-1. Choose Proxy server. The proxy editor opens on first use.
-2. Choose the Type (SOCKS5 or HTTP) and enter the proxy's IP or name, its
-   Port, and the User name and Password if it needs them. Add any Direct IP
-   addresses that should not go through the proxy (one per line,
-   optional; this list is separate from Local's). Click Save proxy.
-3. Choose the Route and click Start proxy. Start checks that the proxy
-   answers and accepts the user name and password.
+1. Run Open-Proxy.cmd as administrator for All programs. Choose Proxy server,
+   then Edit proxy. The editor opens automatically on first use.
+2. Under Proxy protocol, choose the option your provider supports.
 
-Settings are saved encrypted on this computer. The password is never shown
-again; to keep it, leave the Password field empty when you edit the proxy.
-Check exit IP shows the address that websites see.
+   HTTP             Uses HTTP CONNECT for TCP, including HTTPS. Choose
+                    Browsers to use the Windows browser proxy setting
+                    or All programs to route eligible public IPv4 traffic.
+   SOCKS5           Selects All programs. Supports TCP and, if the server
+                    provides a compatible UDP relay, UDP.
+   HTTP or SOCKS5   Selects All programs and TCP only. Use this when both
+                    protocols work on the same server and port. The app
+                    tries HTTP CONNECT first. A timeout, interrupted setup
+                    or temporary gateway failure can trigger one SOCKS5
+                    retry before application data is sent. Login failures
+                    and explicit denials stop the request.
 
-Things to know:
-  * The connection to the proxy is not encrypted by this program (unlike
-    the Host tunnel). HTTPS sites stay encrypted end to end, but the proxy
-    provider, and anyone on the way to it, can see which sites you visit,
-    and an HTTP proxy can read the user name and password.
-  * UDP (games, voice calls) only works with a SOCKS5 proxy that supports
-    UDP. HTTP proxies carry TCP only. The panel says so after Start.
-  * HTTP proxies: all traffic is tunnelled with CONNECT. Some HTTP proxies
-    allow CONNECT only to port 443 (HTTPS); then plain http:// sites and
-    other ports do not work through them. In All programs mode, name lookups
-    use DNS over HTTPS (port 443) so that they work with such proxies.
-  * A proxy program running on this same PC (address 127.0.0.1 or one of
-    this PC's own addresses) works with Edge & Chrome only. All programs
-    mode refuses it, because that program's own traffic would loop back
-    into it.
+3. Enter the proxy address, port and login. Direct IP entries are optional,
+   one IPv4 address per line, and separate from Local's list. Click Save
+   proxy. The app saves the server details encrypted for this Windows user.
+   Leave Password empty when editing to keep a saved password.
+4. For All programs, set the program and IP filters to All. Choose Windows
+   routing and Application traffic as described below. Click Start proxy.
+   Stop proxy before switching methods. The app remembers the last
+   successful choice. Reopen apps to make fresh connections.
+
+Windows routing
+
+  Packet routing (WinDivert) is the default. It uses the signed WinDivert
+  driver to capture eligible traffic without a virtual Ethernet adapter.
+
+  Virtual Ethernet (persistent) uses a dedicated TAP-Windows6 adapter.
+  Starting this method installs it if missing. Later starts reuse it.
+  The adapter handles traffic Windows already sends to it. WinDivert
+  handles other eligible traffic. Stop proxy and Exit program both keep
+  the adapter installed.
+
+  Neither All programs method rewrites Windows routes, DNS, adapter
+  properties or the Windows browser proxy setting. There is no need to
+  edit your network settings to switch methods.
+
+Application traffic
+
+  TCP only supports web browsing, HTTPS and Check exit IP. With SOCKS5
+  you can also select TCP + UDP or UDP only. UDP requires UDP ASSOCIATE
+  and a relay on the proxy server IP. UDP only blocks web browsing and
+  Check exit IP. DNS over HTTPS and SOCKS5 control still use TCP.
+
+  All programs handles new public IPv4 connections. The proxy server,
+  LAN destinations, Direct IPs, existing TCP connections, RDP ports and
+  existing Astrill UDP ports stay outside packet capture. Captured DNS
+  queries use HTTPS through the proxy. Unsupported application UDP and
+  new global IPv6 TCP and UDP connections are blocked. ICMP follows
+  Windows routes. Stop or a router exit ends packet capture.
+
+The proxy provider can see connection destinations. The app sends the
+proxy login over the provider's HTTP or SOCKS5 connection without extra
+encryption. HTTPS remains encrypted between your app and the website.
+Some HTTP proxies accept CONNECT only on port 443, which can prevent plain
+HTTP or other services from working.
+
+For automatic startup, the optional --start-proxy argument to runtime/app.py
+starts the saved proxy in All programs mode with the remembered Windows
+routing choice when launching a new copy.
 
 CHANGING ADDRESSES
 
@@ -236,3 +266,12 @@ or remove Direct IP addresses (one per line). Click Save addresses, then
 Start proxy. Settings are saved on this computer. Use the pairing code of
 that Host. Existing routed terminals keep the old environment; close and
 reopen them after a change.
+
+HTTPS AND TCP STARTUP
+
+For All programs, the router checks DNS over HTTPS through the saved
+proxy before starting capture. If that check fails, normal Windows routing continues.
+A stalled proxy handshake can retry once within a shared 20-second budget.
+Application requests are never replayed. The program prepares up to three
+short-lived SOCKS5 sessions as traffic arrives. Stop closes unused sessions.
+An HTTP or SOCKS5 server can still impose delays or deny specific sites.

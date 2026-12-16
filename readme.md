@@ -11,7 +11,8 @@ Instead of a Host, Local can also use a SOCKS5 or HTTP proxy server, such as
 one from a proxy provider (**Proxy server** in the panel). See
 [Proxy server mode](#proxy-server-mode).
 
-Python is bundled, so nothing needs to be installed. The same folder runs on
+Python and the Windows process matcher are bundled. The optional download
+queue uses Node.js 24. The same folder runs on
 both computers, and both must run the same version.
 
 For step-by-step setup instructions for end users (firewall, MuMuPlayer and
@@ -23,15 +24,12 @@ program works, how it is configured, and how to develop it.
 ```
 LOCAL PC                                                        HOST PC
 ────────                                                        ───────
-Route "Edge & Chrome"          Route "All programs"
-Edge / Chrome / curl           every program (TCP and UDP)
-  │ Windows proxy setting        │ virtual adapter (sing-box + Wintun,
-  ▼ → PAC script                 │ started elevated by tun_helper.py)
-HTTP proxy + PAC  :18768         │
-  │                              │
-  └──────────────┬───────────────┘
-                 ▼
-        SOCKS5 127.0.0.1:1080 (password per launch)
+HTTP (Windows PAC) or SOCKS5 (explicit HTTP proxy)
+  │
+  ▼
+HTTP proxy + PAC 127.0.0.1:18768      SOCKS5 127.0.0.1:1080
+  └──────────────┬───────────────────────┘
+          Local connection policy
                  │  warm, verified connections; TLS 1.3, pinned certificate
                  └─────────────── TCP 8443 ─────────────►  listener 0.0.0.0:8443
                                                                    │
@@ -47,77 +45,162 @@ HTTP proxy + PAC  :18768         │
   leaves from the Host address that the tunnel arrived on, so the exit IP
   stays the same.
 * **Local** runs two loopback listeners:
-  * A SOCKS5 server on port 1080 (TCP CONNECT and UDP ASSOCIATE). Only the
-    program itself uses it, with a password that changes at every launch.
+  * A SOCKS5 server on port 1080 (TCP CONNECT and UDP ASSOCIATE). The panel
+    provides a separate login for same-user apps. It changes on each Start.
   * An HTTP proxy on port 18768 that also serves the PAC scripts. It accepts
     only programs running as the same Windows user.
 * **Route** on Local:
-  * **Edge & Chrome**: **Start** points the current user's Windows (WinINet)
+  * **HTTP**: **Start** points the current user's Windows (WinINet)
     LAN proxy setting at `http://127.0.0.1:18768/windows.pac`. **Stop**
     restores the previous setting.
-  * **All programs**: **Start** asks for administrator approval and creates
-    a virtual network adapter that takes all TCP and UDP traffic into the
-    SOCKS5 server. **Stop** removes it. The Windows proxy setting is not
-    touched.
-* **Strict routing** (All programs only, on by default): sing-box's
-  `strict_route`. On, Windows blocks DNS outside the adapter and IPv6 is
-  unreachable, so nothing leaks past the Host. Off, VirtualBox-based
-  programs such as MuMu Player can resolve names again, but DNS and IPv6 may
-  use Local's own connection. The choice is remembered.
+  * **SOCKS5** uses the same HTTP listener without installing a Windows
+    proxy script. Set each app's HTTP and HTTPS proxy to `127.0.0.1:18768`
+    or launch tools from **Open routed terminal**.
 * **Speed**: while running, the panel shows ↓ download and ↑ upload speed
   through the tunnel (see [Speed](#speed)).
-* While Local is stopped, the HTTP helper keeps running and sends traffic
-  directly. Clients that still point at it, such as an Android emulator,
-  keep working, but they use Local's own Internet connection.
+* While Local is stopped, the HTTP helper normally sends traffic directly.
+  TCP Block, unreadable settings and Require Astrill prevent this fallback.
 
 ### Routing on Local while started
 
-| Traffic | Edge & Chrome | All programs |
-|---|---|---|
-| `http://` and `https://` to Internet hosts | Host | Host |
-| Other TCP (games, mail, SSH, apps without proxy settings) | Local's own connection | Host |
-| UDP (voice, games) | Local's own connection | Host |
-| DNS lookups | Local's own resolver | Host (TCP to 1.1.1.1)\* |
-| HTTP/3 (QUIC) | Local's own connection | Refused, browsers fall back to TCP |
-| A Direct IP (literal IP, any port) | Local's own connection | Local's own connection |
-| LAN and loopback addresses | Local's own connection | Local's own connection |
-| ping | Local's own connection | Local's own connection |
-| IPv6 | Local's own connection | Blocked, programs use IPv4\* |
+Both routes carry HTTP and HTTPS CONNECT from compatible clients. Direct
+IP exceptions bypass the upstream. SOCKS5 clients can also submit UDP traffic.
+HTTP and CONNECT use the same tunnel code directly after checking ownership
+and traffic policy. A warning appears if Windows has already selected
+PairedAppProxy for an upstream address. The application leaves that route intact.
+When Windows selects Astrill VPN for the paired Host or
+proxy server, the upstream TCP socket uses that interface. The app leaves
+VPN connection management and existing VPN settings to Windows and Astrill.
 
-\* With **Strict routing** on, as designed in the sing-box configuration
-(`dns_mode` hijack with `strict_route`, and an adapter without an IPv6
-address). Not yet verified on Windows: check with a DNS and IPv6 leak test on
-the first run. With it off, Windows may send some lookups, and all IPv6
-traffic, over Local's own connection.
+Open **TCP, UDP and traffic filters** while stopped. The **...** button
+lists executables running as the current user. The native matcher checks
+the program opening the connection, which may be a browser network process.
+Unidentified clients are blocked when program filtering applies. Program
+and IPv4 rules both have to match for Proxy. Unmatched traffic goes direct.
+An IP allowlist sends hostnames direct because no extra DNS lookup is made.
+Direct and Block apply to the whole selected protocol. **Require Astrill VPN**
+requires Windows to select that interface for the upstream socket. Explicit
+Direct routes and applications outside the proxy remain under Windows control.
 
 ### Proxy server mode
 
-Choosing **Proxy server** makes Local send its traffic to a SOCKS5 or HTTP
-proxy instead of the Host. Everything else works as on Local: both Routes,
-Direct IPs (a separate list), **Check exit IP**, the speed display and the
-routed terminal. Local's SOCKS5 server stays the single entry point: each
-connection it accepts is forwarded to the proxy server.
+Choose **Proxy server** → **Edit proxy**. Enter the endpoint and login from
+your provider, choose **Proxy protocol** and click **Save proxy**. This role
+uses its own list of **Direct IP** exceptions. To keep a saved password,
+leave the password field empty. The panel never displays the saved password.
 
-| | SOCKS5 proxy | HTTP proxy |
+| Proxy protocol | Route | How a new connection starts |
 |---|---|---|
-| TCP | SOCKS5 CONNECT, hostnames resolved by the proxy | `CONNECT host:port`, also for plain `http://` |
-| Login | RFC 1929 username and password, or none | `Proxy-Authorization: Basic`, or none |
-| UDP | SOCKS5 UDP ASSOCIATE, if the proxy supports it | Not possible: the panel says so after Start |
-| DNS in All programs | DNS over HTTPS to 1.1.1.1, through the proxy | Same (port 443, which HTTP proxies usually allow) |
+| **HTTP** | **Browsers** or **All programs** | HTTP CONNECT, including for HTTPS and plain HTTP |
+| **SOCKS5** | **All programs** | SOCKS5 CONNECT for TCP and UDP ASSOCIATE for supported UDP traffic |
+| **HTTP or SOCKS5** | **All programs**, TCP only | HTTP CONNECT first, with one SOCKS5 retry on a transient setup failure |
 
-**Start** resolves the proxy's name once, then opens one test connection
-(to 1.1.1.1:443) to check that the proxy answers and accepts the login. Only
-a failure of the proxy itself stops Start; a proxy that refuses that test
-destination still starts. After Start, a refusal of the proxy itself
-(unreachable, login rejected) is shown in the panel, while a refused
-destination only fails that connection.
+Use **HTTP or SOCKS5** only when the same address, port and login support
+both protocols. A stalled handshake, interrupted setup or temporary gateway
+error can trigger the retry within a shared 20-second setup budget. A login
+failure or explicit policy denial ends the request. The app never retries a
+connection after passing application data to the proxy. Applications must
+retry interrupted transfers themselves.
 
-In All programs mode, the proxy's addresses are kept off the virtual
-adapter. A proxy on this PC (loopback or one of its own addresses) is
-refused there, because its own traffic would loop back into it, and so is
-a SOCKS5 UDP relay at an address other than the proxy's.
+**Browsers** uses the current user's Windows browser proxy setting.
+**All programs** requires administrator rights. Start `Open-Proxy.cmd` as
+administrator, set the program and IP filters to **All**, and choose
+**Windows routing** independently of the proxy protocol.
+
+| Windows routing | How traffic reaches the proxy |
+|---|---|
+| **Packet routing (WinDivert)** | The default. WinDivert captures eligible connections without a virtual Ethernet adapter. |
+| **Virtual Ethernet (persistent)** | The app uses its own TAP-Windows6 device for traffic Windows already directs there. WinDivert handles the other eligible connections. |
+
+Selecting **Virtual Ethernet** and starting the proxy installs the dedicated
+device if absent. Later starts reuse it. **Stop proxy** and **Exit program**
+leave it installed. Both methods use the signed WinDivert driver. Neither
+rewrites Windows routes, DNS, adapter properties or the browser proxy setting.
+Windows may retain the WinDivert service entry.
+
+Under **Application traffic**, choose **TCP only** for browsing and HTTPS.
+SOCKS5 also offers **TCP + UDP** and **UDP only**. UDP needs a compatible
+relay on the proxy server's IP. **UDP only** blocks application TCP,
+including **Check exit IP**, while SOCKS5 control and DNS over HTTPS still
+use TCP. HTTP and automatic protocol selection carry application TCP only.
+
+Click **Start proxy**. The app resolves the server name, checks the login
+and, for **All programs**, validates DNS over HTTPS through the proxy
+before capture begins. Open new connections after starting. **Stop proxy** lets
+you change methods. The optional `--start-proxy` argument to `runtime/app.py`
+starts a new copy in **All programs** mode with the saved server and the
+last successful Windows routing choice.
+
+Packet capture covers new public IPv4 connections. The proxy server, LAN
+destinations, Direct IPs, existing TCP connections, RDP ports (3389 and
+the Windows listener port) and existing Astrill UDP ports are excluded.
+Captured IPv4 DNS uses HTTPS through the proxy. Unsupported application UDP
+and new global IPv6 TCP and UDP connections are blocked. ICMP follows
+Windows routes. Stopping the router or losing the helper ends capture.
 
 ## Speed
+
+### Parallel file downloads
+
+The desktop panel starts a private download service on demand. Use
+**Accelerated HTTPS downloads** after Start and allow Node through your
+filters. Closing the program stops its worker. The standalone API below
+uses the same port and database, so run one service at a time.
+
+With Local or Proxy server mode running, Node.js 24 can download an explicit
+HTTPS URL through the active proxy:
+
+```powershell
+node runtime/download.ts "https://example.com/file.zip" "C:\Downloads\file.zip"
+```
+
+The output directory must already exist and support hard links, as NTFS does.
+The command uses two to eight concurrent workers for files above 2 MiB when the
+origin proves range support and returns a strong ETag. Every segment must
+match the probed representation and byte count. If the origin later sends a
+full response or changes the representation, the command restarts sequentially.
+The command prints a SHA-256 digest and accepts a trusted expected digest as the
+optional third argument. It publishes the finished file without overwriting
+an existing output. HTTPS stays encrypted through CONNECT. URLs requiring
+redirects, credentials, direct routing, or a port other than 443 are unsupported.
+
+Press **Ctrl+C** to pause the command. Run the same command again to resume.
+New jobs request the first 2 MiB as the initial range. A shorter valid
+response containing the entire file needs only one request. Eligible transfers
+above 2 MiB keep these bytes and fetch the remaining ranges concurrently. Resume and
+cache checks use a one-byte request. An interrupted range can continue
+within a running job from the last written byte after validating the
+remaining range against the original strong ETag. After restarting the app,
+verified complete segments are reused only when the URL, strong ETag, total
+size, segment boundaries, and saved checksums still match. Sequential
+transfers and unfinished segments restart. The work directory beside the
+output contains the local recovery databases.
+
+### Download job API
+
+Node.js 24 can also run the local single-user queue. Start Local or Proxy
+server mode first, then start the service from PowerShell:
+
+```powershell
+$env:PAIRED_DOWNLOAD_TOKEN = node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
+node runtime/download-api.ts
+```
+
+Use the generated value in the `Authorization: Bearer` header of each
+request to `http://127.0.0.1:18769`. Send a JSON object containing `url`
+to `POST /api/v1/downloads`. Each job supports status, pause, resume,
+retry, cancel, and completed-file retrieval under `/api/v1/downloads/{id}`.
+`GET /api/v1/metrics` reports queue counts, active bytes, retries and workers.
+Optional JSON fields are `priority` (high, normal or low), `bytesPerSecond`
+(0 or 65536 through 1000000000) and `sha256` (64 hex digits). The queue
+shares identical active jobs with the same rate and expected digest. It
+serves priorities in a 4:2:1 rotation between jobs and skips empty queues.
+Job status includes bytes received across attempts, verified bytes reused,
+file size when known and retry count. The SQLite database stores full URLs.
+Avoid signed links, private data and tokens.
+The queue uses SQLite under `%LOCALAPPDATA%\PairedAppProxy\downloads`.
+After a service restart, interrupted jobs appear paused. Resume them to
+reuse verified chunks.
 
 A new connection through the tunnel costs these round trips (RTT) between
 Local and the Host before the application's own first exchange:
@@ -168,15 +251,13 @@ on the Host, the tunnel is not the bottleneck.
 
 ## Requirements
 
-* Windows 10 or 11, x64, on both computers. **All programs** needs
-  administrator approval on Local at every Start.
+Use Windows 10 or 11, x64. You need one PC to use a proxy provider.
+For a paired Host and Local, also check both requirements below.
+
 * Local must be able to reach the Host on TCP 8443. Allow this port inbound
   on the Host, preferably only from Local's public IPv4 address, and forward
   it if a router is in front of the Host.
 * Both computers need to stay awake while the connection is in use.
-* If `runtime\sing-box\sing-box.exe` is missing (see
-  [sing-box.exe and Git LFS](#sing-boxexe-and-git-lfs)), the Host must be able to reach
-  `github.com` on the first All programs Start.
 
 ## Quick start
 
@@ -187,23 +268,20 @@ on the Host, the tunnel is not the bottleneck.
    opens the address editor. Enter the **Host IP**, plus any **Direct IP**
    addresses, then click **Save addresses**.
 3. Choose the **Route**, paste the code and click **Start proxy**. Local saves
-   the code, so later starts can leave the field blank. For **All programs**,
-   leave **Strict routing** on unless a program such as MuMu Player has no
-   network.
+   the code, so later starts can leave the field blank.
 4. Leave the Host running. From then on, use **Start proxy** and
    **Stop proxy** on Local.
 5. To check the connection, click **Check exit IP** on Local, or open
    `https://api.ipify.org` in a new Edge or Chrome tab.
 
-To use a proxy server instead of a Host, choose **Proxy server**, enter its
-type, address, port, user name and password under **Edit proxy**, click
-**Save proxy**, choose the **Route** and click **Start proxy**.
+To use a provider instead, follow [Proxy server mode](#proxy-server-mode).
+You can skip pairing and the Host firewall setup.
 
-For curl and other command-line tools in **Edge & Chrome** mode, click
+For curl and other command-line tools in **HTTP** mode, click
 **Open routed terminal** on Local. The Command Prompt it opens has
 `http_proxy`, `https_proxy` and `no_proxy` already set. `no_proxy` lists only
 loopback addresses. Requests to Direct IPs go to the local helper, which sends
-them out directly. In **All programs** mode every terminal is already routed.
+them out directly.
 
 ### Control panel window and tray icon
 
@@ -217,7 +295,7 @@ While the program runs, a round icon sits in the notification area:
 
 | Icon colour | Meaning |
 |---|---|
-| Green | Running. The tooltip names the role and Route, e.g. *Running as Local · All programs* |
+| Green | Running. The tooltip names the role and Route, e.g. *Running as Local · SOCKS5* |
 | Amber | Starting |
 | Grey | Proxy stopped (the program and its local helpers still run) |
 
@@ -226,8 +304,8 @@ While the program runs, a round icon sits in the notification area:
 * Closing the window leaves the program running in the notification area.
   Running `Open-Proxy.cmd` again also brings the window back.
 * **Exit program**, in the panel or in the icon's right-click menu, stops the
-  proxy, restores Local's network settings, removes the icon and closes the
-  window.
+  proxy, restores any browser proxy setting the app changed, removes the
+  icon and closes the window. The dedicated Ethernet device stays installed.
 
 If Windows hides new icons, it is under the **^** arrow on the taskbar.
 Drag it onto the taskbar to keep it visible.
@@ -238,16 +316,16 @@ only reports that the program is already running.
 
 ## Configuration
 
-No IP addresses are built into the program. The Host needs none. On Local,
+You supply the server addresses. The Host needs none. On Local,
 **Start proxy** stays disabled until the Host IP is entered.
 
 | Setting | Default | Where to change it |
 |---|---|---|
 | Host IP | None, required on Local | Control panel → **Edit addresses** |
 | Direct IP | None, optional | Control panel → **Edit addresses** (one per line) |
-| Route | Edge & Chrome | Control panel, remembered per PC |
-| Strict routing (All programs) | On | Control panel, remembered per PC |
-| Proxy server: type, address, port, user name, password, Direct IP | None | Control panel → **Proxy server** → **Edit proxy** |
+| Local route | HTTP | Control panel, remembered per PC |
+| Windows routing | Packet routing (WinDivert) | **Proxy server** → **All programs** → **Windows routing** |
+| Proxy protocol, address, port, user name, password, Direct IP | None | Control panel → **Proxy server** → **Edit proxy** |
 | Tunnel port | `8443` | `MAIN_PORT` in `runtime/proxy.py` |
 | Local SOCKS5 port | `127.0.0.1:1080` | `LOCAL_PORT` in `runtime/proxy.py` |
 | Local HTTP proxy / PAC port | `127.0.0.1:18768` | `PORT` in `runtime/routing.py` |
@@ -262,7 +340,7 @@ Each PC keeps its state in `%LOCALAPPDATA%\PairedAppProxy\settings\`:
 | `end.bin` | The saved pairing code on Local, also DPAPI-encrypted |
 | `addresses.bin` | The Host IP and Direct IPs you entered, DPAPI-encrypted. An older plain `addresses.json` is converted and deleted at startup. |
 | `proxy-server.bin` | The proxy server's type, address, port, user name, password and Direct IPs, DPAPI-encrypted. The password is never sent back to the panel. |
-| `preferences.json` | The last role, Route and Strict routing choice (not secret, plain JSON) |
+| `preferences.json` | The last role, route and successful all-program Windows routing choice |
 | `split-routes-backup.json` | The Windows proxy settings from before Start. It is used to restore them after Stop or a crash. |
 | `web-routes.lock` | Single-instance lock |
 
@@ -274,13 +352,7 @@ The control panel window keeps its Edge (or Chrome) profile in
 program, and you can delete it while the program is closed.
 
 Deleting `main.bin` gives the Host a new identity, and Local then needs a new
-pairing code. **All programs** mode writes no settings files: its
-configuration goes to the elevated helper over a loopback socket, and
-sing-box's log stays in the helper's memory. The only file it may write is
-`runtime\sing-box\sing-box.exe` itself, when that file has to be downloaded.
-The download uses two temporary files in the same folder,
-`sing-box-download.zip.part` and `sing-box.exe.part`, which are deleted
-afterwards.
+pairing code.
 
 ## Security model
 
@@ -303,22 +375,9 @@ afterwards.
   * The HTTP proxy and PAC server (port 18768) look up which process opened
     each connection and refuse it (HTTP 403) unless that process runs as the
     same Windows user (or as LocalSystem).
-* **All programs mode.** The elevated helper refuses to run any
-  `sing-box.exe` whose SHA-256 differs from the bundled 1.14.8 release. A
-  missing or different file is replaced only by a download whose archive and
-  `sing-box.exe` both match pinned SHA-256 values. It
-  receives its configuration only from the program that started it (a
-  one-time value on its command line) and puts sing-box in a Windows job
-  object, so sing-box ends if the helper ends. If the program exits or
-  crashes, the helper ends sing-box. The adapter is never deleted (see
-  *Other programs' network adapters* below).
-  The program folder is writable by the user, so a program already running
-  as that user could change these files; administrator approval is asked at
-  every Start.
 * **Proxy server mode.** The connection to the proxy server is plain SOCKS5
-  or HTTP, as those protocols are: this program does not encrypt it. HTTPS
-  sites stay encrypted end to end, but the proxy and anyone on the path to it
-  can see the destinations, and an HTTP proxy's Basic login can be read. The
+  or HTTP. HTTPS stays encrypted end to end. The provider and anyone on the
+  path to the proxy can see destinations and unencrypted proxy logins. The
   saved password is DPAPI-encrypted, and the panel only learns whether one is
   saved.
 * **Control panel.** The panel listens on `127.0.0.1` at a random port.
@@ -340,8 +399,7 @@ afterwards.
 * **Windows proxy settings.** The program puts back the previous settings
   only if the current ones are still its own.
 * **Limits.** The tunnel listeners (the Host's port 8443 and Local's SOCKS5
-  port) accept at most 1024 connections at a time each; in All programs mode
-  every TCP flow, UDP association and warm connection counts. The HTTP proxy
+  port) accept at most 1024 connections at a time each. The HTTP proxy
   accepts at most 128.
 
 ## Project layout
@@ -356,43 +414,30 @@ runtime\
   split_app.py                SplitProxy: address settings, Route, Windows proxy switching, routed terminal
   proxy.py                    Host/Local/Proxy server roles, SOCKS5 server, tunnel protocol, warm pool, TCP and UDP relay
   upstream.py                 Proxy server mode: SOCKS5 and HTTP proxy client (login, CONNECT, UDP ASSOCIATE)
+  traffic.py, peer.py         Local policies, socket ownership and private matcher pipes
+  native\                     Windows Go source and executable for program selection and matching
+  download_panel.py           Starts and controls the authenticated download queue
+  download*.ts                HTTPS transfers, local job API and tests
   identity.py                 Certificate generation, DPAPI storage, pairing code format
   routing.py                  Local HTTP proxy (h11) and PAC script generation
   peer.py                     Same-user check for loopback connections
   windows_routes.py           Saves, applies and restores WinINet per-connection proxy settings
-  tun.py                      All programs mode: sing-box configuration, elevation, helper lifecycle
-  tun_helper.py               Elevated helper that runs sing-box and ends it without deleting adapters
-  adapters.py                 Lists Windows network adapters; guards other programs' Wintun adapters
-  sing-box\                   sing-box 1.14.8 (GPL-3.0-or-later, Git LFS), LICENSE and NOTICE.txt
+  windows_egress.py           Per-socket selection of an existing Astrill route
+  tun_helper.py               Refuses adapter requests from older running versions
+  tun.py, adapters.py         Legacy protocol and device inventory utilities
+  desktop_tunnel.py           Manages the Windows packet router
+  packet\                     Desktop router source, route.exe and WinDivert
+  tap_device.py               Persistent application-owned TAP device
+  tap\                        TAP-Windows6 driver, source archive and license
+  sing-box\                   Legacy notices
   panel.html / .css / .js     Control panel UI
   test_*.py, test_panel.js    Tests
   Lib\                        Bundled packages: cryptography, cffi, pycparser, h11
   python*.dll, python314.zip  Embedded CPython 3.14 for Windows x64
 ```
 
-### sing-box.exe and Git LFS
-
-`runtime/sing-box/sing-box.exe` (82 MB) is stored with Git LFS. These copies
-contain only a 133-byte text pointer in its place:
-
-* a Git clone made without Git LFS (fix: install Git LFS, then run
-  `git lfs pull`);
-* a GitHub "Download ZIP", unless the repository's "Include Git LFS objects
-  in archives" setting is on.
-
-Such a copy still works. At the first **All programs** Start, Local:
-
-1. downloads the official sing-box 1.14.8 release archive (about 32 MB) from
-   GitHub through its own HTTP proxy, so the download leaves from the Host.
-   The panel shows the progress, and **Cancel start** stops it;
-2. checks the archive's SHA-256 (`RELEASE_SHA256` in `tun.py`), extracts
-   `sing-box.exe` and checks its SHA-256 (`SING_BOX_SHA256`);
-3. puts the file in `runtime\sing-box` and continues with the
-   administrator prompt.
-
-If either check or the download fails, nothing is installed and the error
-names the archive to download by hand. Start waits up to 10 minutes in total,
-for a slow Host.
+The desktop launcher has no dependency on the legacy sing-box binary.
+The desktop runs packet/route.exe for all-program routing.
 
 ### Tunnel protocol (`PAP1`)
 
@@ -415,7 +460,7 @@ replies `Y` (accepted) or `N` (wrong token).
 ## Development and tests
 
 The Windows-specific parts (WinINet, DPAPI, the routed terminal, the Windows
-same-user check, elevation and sing-box) only run on Windows. On Linux,
+same-user check) only run on Windows. On Linux,
 `peer.py` checks the user through `/proc/net/tcp`. On other systems it
 accepts every loopback connection. The rest of the code also runs on Linux
 and macOS, which is useful for tests.
@@ -452,9 +497,9 @@ python -m unittest test_address_settings test_panel_cancel test_local_access tes
   `sing-box.exe` is refused without leaving files behind. It also checks the
   adapter guard with stand-in device lists: this program's own adapter ID
   (as sing-tun derives it), which adapters block Start, which disappeared
-  adapters are named, and that a failed device listing lets Start go on.
+  adapters are named, and that a failed device listing blocks Start.
 * `test_panel.js` checks the panel's buttons in each state, the speed shown
-  from two readings, and the download progress message.
+  from two readings, and compatibility with older panels.
 
 Both commands pass on Linux with Python 3.12. The following command uses the
 bundled Windows runtime. It is untested:
@@ -465,54 +510,28 @@ python.exe -m unittest test_address_settings test_panel_cancel test_local_access
 ```
 
 Not covered by automated tests: the WinINet switching, DPAPI encryption, the
-Windows same-user lookup, the UAC prompt, `tun_helper.py`, the Windows device
-listing in `adapters.py`, sing-box itself,
-the sing-box download from GitHub through a real Host, the launcher, the
+Windows same-user lookup, the launcher, the
 control panel window (`window.py`) and the tray icon (`tray.py`).
 
 ## Known limitations
 
-* **In Edge & Chrome mode, LAN and intranet sites do not load in the
+* **On Local with the HTTP route, LAN and intranet sites do not load in the
   browser.** The PAC script sends every `http(s)` host except loopback and
-  the Direct IPs to the Host, and the Host refuses private addresses. All
-  programs mode keeps LAN addresses on Local's own network.
+  the Direct IPs to the Host, and the Host refuses private addresses.
 * The Host connects only to public IPv4 destinations. It refuses IPv6 and
   hostnames that contain underscores or have only one label.
-* In All programs mode, intranet hostnames that only Local's own DNS server
-  knows can't be resolved, because lookups go through the Host.
 * Plain `http://` requests that ask for a protocol upgrade (WebSocket over
-  `ws://`) are refused in Edge & Chrome mode. `https://` and `wss://` work.
-* Direct-IP rules match only the literal IP. A hostname that resolves to that
-  IP is routed through the Host.
-* UDP travels inside the TCP tunnel. That suits games, voice and DNS, but
-  under packet loss it is slower than a UDP-based VPN.
+  `ws://`) are refused in HTTP mode. `https://` and `wss://` work.
+* On Local, Direct-IP rules match only the literal IP. A hostname that
+  resolves to that IP is routed through the Host.
+* In paired mode, UDP travels inside the Host's TCP tunnel. Packet loss
+  can delay games, voice calls and DNS queries.
 * Relayed TCP connections have no idle timeout. UDP associations close after
   5 minutes without datagrams.
 * The tunnel port (8443) can only be changed in code.
-* **Other programs' network adapters.** This program deletes no network
-  adapter. sing-box embeds Wintun 0.14.1 (`wintun.dll`), and Wintun's source
-  shows that every time it creates, opens or closes an adapter, it deletes
-  every Wintun adapter on the PC that is hidden (not present) or present
-  with a problem such as *disabled*, whichever program it belongs to.
-  Wintun's licence forbids changing the library, so the program works
-  around it:
-  * **Start** first lists the network adapters (`adapters.py`). If another
-    program's Wintun adapter is present but disabled or failed, Start is
-    refused with its name: enable it or connect its VPN, or use Edge &
-    Chrome. Hidden leftovers can't be protected and don't block Start.
-  * **Stop and Exit** end sing-box instead of asking it to stop, so Wintun's
-    close (which deletes this program's adapter and sweeps the others) never
-    runs. Windows removes the adapter's routes; the adapter stays as a hidden
-    device that the next Start reuses.
-  * Adapters that disappear anyway (any type, not only Wintun) are named in
-    the panel after Start or Stop.
-
-  Still open: Start itself creates the adapter, which triggers one sweep;
-  hidden Wintun adapters of other programs are lost then. None of this has
-  been run on Windows.
 * **HTTP proxies** carry TCP only, and some allow `CONNECT` only to port 443,
   which breaks plain `http://` sites and other ports through them.
-* **Proxy server mode with All programs** refuses a proxy program running on
-  this PC; use Edge & Chrome for one.
 
 See [version.md](version.md) for the version history.
+
+

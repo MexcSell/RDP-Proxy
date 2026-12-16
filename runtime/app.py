@@ -7,6 +7,8 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+from peer import running_programs
+from download_panel import DownloadPanel
 import secrets
 import socket
 import ssl
@@ -44,12 +46,19 @@ def detect_role(main_ip):
 async def check_ip(proxy):
     if not proxy.listener or proxy.role not in ("end", "proxy"):
         raise ValueError("Start Local or Proxy server first.")
+    if proxy.mode == "all" and proxy.policy.tcp == "block":
+        raise ValueError("The HTTPS exit check needs TCP. UDP only is active.")
     host = "api.ipify.org"
     w = None
     try:
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(32):
             try:
-                r, w = await socks_stream(host, 443, proxy.local_port, proxy.socks_auth)
+                if proxy.mode == "all" and getattr(proxy.tun, "packet_backend", False):
+                    # Match a normal application, so the check also exercises packet capture.
+                    import socket
+                    r, w = await asyncio.open_connection(host, 443, family=socket.AF_INET)
+                else:
+                    r, w = await socks_stream(host, 443, proxy.local_port, proxy.socks_auth)
                 # Local connects optimistically, so a Host-side failure shows up here.
                 await w.start_tls(ssl.create_default_context(), server_hostname=host)
             except (OSError, EOFError) as exc:
@@ -85,7 +94,10 @@ async def check_ip(proxy):
                     if not block:
                         break
                     data += block
-            return {"ip": str(ipaddress.IPv4Address(bytes(data).decode().strip()))}
+            result = {"ip": str(ipaddress.IPv4Address(bytes(data).decode().strip()))}
+            if proxy.role == "proxy" and proxy.upstream:
+                result["matches_server"] = result["ip"] in proxy.upstream.ips
+            return result
     finally:
         if w is not None:
             w.close()
@@ -98,6 +110,7 @@ class Panel(http.server.ThreadingHTTPServer):
     def __init__(self, proxy, loop, preferred):
         self.proxy, self.loop, self.preferred = proxy, loop, preferred
         self.start_task = None
+        self.downloads = DownloadPanel()
         self.secret = secrets.token_urlsafe(32)
         super().__init__(("127.0.0.1", 0), Handler)
         self.authority = f"127.0.0.1:{self.server_port}"
@@ -111,10 +124,23 @@ class Panel(http.server.ThreadingHTTPServer):
 
     async def action(self, path, data):
         p = self.proxy
+        if path == "/api/downloads":
+            if not p.listener or p.role not in ("end", "proxy"):
+                raise ValueError("Start Local or Proxy server first.")
+            return await self.downloads.action(data)
+        if path == "/api/programs":
+            return {"programs": await asyncio.to_thread(running_programs)}
+        if path == "/api/traffic":
+            return await p.configure_traffic(data)
+        if path == "/api/socks":
+            if not p.listener or p.role not in ("end", "proxy"):
+                raise ValueError("Start Local or Proxy server first.")
+            user, password = p.app_auth
+            return {"user": user.decode(), "password": password.decode()}
         if path == "/api/start":
             if self.start_task is not None:
                 raise ValueError("A start operation is already in progress.")
-            options = {"strict": data["strict"]} if "strict" in data else {}
+            options = {key: data[key] for key in ("strict", "backend") if key in data}
             task = asyncio.create_task(p.start(data.get("role", ""), data.get("code", "").strip(),
                                                data.get("mode", ""), **options))
             self.start_task = task
@@ -134,6 +160,7 @@ class Panel(http.server.ThreadingHTTPServer):
             return {**result, "preferred": self.preferred}
         if path == "/api/stop":
             await self.cancel_start()
+            await self.downloads.close()
             return await p.stop()
         if path == "/api/terminal":
             return p.terminal()
@@ -184,15 +211,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(403, {"error": "Open the control panel from the program."})
         try:
             n = int(self.headers.get("Content-Length", "0"))
-            if n < 0 or n > 4096:
+            if n < 0 or n > (65536 if self.path == "/api/traffic" else 4096):
                 raise ValueError("Invalid request size.")
             data = json.loads(self.rfile.read(n))
             if not isinstance(data, dict) or any(not isinstance(v, str) for v in data.values()):
                 raise ValueError("Invalid request.")
             future = asyncio.run_coroutine_threadsafe(s.action(self.path, data), s.loop)
             try:
-                # Start may download sing-box (about 32 MB through the Host) and then wait
-                # for the administrator prompt of All programs mode.
                 result = future.result(timeout=600 if self.path == "/api/start" else 35)
             except concurrent.futures.TimeoutError:
                 future.cancel()
@@ -229,7 +254,7 @@ def show_error(text):
 
 
 ROLES = {"main": "Host", "end": "Local", "proxy": "Proxy server"}
-ROUTES = {"browser": "Edge & Chrome", "all": "All programs"}
+ROUTES = {"all": "All programs", "browser": "HTTP", "manual": "SOCKS5"}
 
 
 def tray_status(proxy, panel):
@@ -264,7 +289,8 @@ def run():
     (folder / "web-routes.url.txt").unlink(missing_ok=True)
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
-    proxy = SplitProxy(folder)
+    from desktop_tunnel import DesktopTunnel
+    proxy = SplitProxy(folder, tun=DesktopTunnel())
     # Preselect the role used last time; otherwise guess from the saved Host IP.
     role = proxy.preferences["role"] or detect_role(proxy.main_ip)
     panel = Panel(proxy, loop, role)
@@ -286,6 +312,7 @@ def run():
     async def dispatch(path, data):
         if path == "/api/quit":
             await panel.cancel_start()
+            await panel.downloads.close()
             await proxy.shutdown()
             threading.Thread(target=stop_serving, daemon=True).start()
             return {"closed": True}
@@ -293,6 +320,7 @@ def run():
 
     async def close_all():
         await panel.cancel_start()
+        await panel.downloads.close()
         await proxy.shutdown()
 
     panel.action = dispatch
@@ -304,6 +332,13 @@ def run():
             asyncio.run_coroutine_threadsafe(proxy.routes.listen(), loop).result(timeout=5)
         except (ValueError, OSError, TimeoutError) as exc:
             proxy.last = str(exc)
+    if sys.argv[1:] == ["--start-proxy"]:
+        async def start_saved():
+            try:
+                await panel.action("/api/start", {"role": "proxy", "mode": "manual"})
+            except (ValueError, OSError, EOFError) as exc:
+                proxy.last = str(exc)
+        asyncio.run_coroutine_threadsafe(start_saved(), loop)
     try:
         if tray is None:
             window.show(panel.url)
@@ -330,3 +365,4 @@ if __name__ == "__main__":
         run()
     except Exception as exc:
         show_error(str(exc))
+

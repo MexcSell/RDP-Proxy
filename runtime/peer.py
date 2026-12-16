@@ -6,6 +6,11 @@ tests): /proc/net/tcp names the user directly. Anything that cannot be
 identified is refused.
 """
 import os
+import asyncio
+import contextlib
+import json
+from pathlib import Path
+import subprocess
 import socket
 import struct
 
@@ -19,9 +24,52 @@ ERROR_INSUFFICIENT_BUFFER = 122
 
 _win = None
 _own_sid = None
+HELPER = Path(__file__).resolve().parent / "native" / "programs.exe"
 
 
-def same_user(writer):
+class OwnerChecks:
+    """Read one fresh Windows TCP table for peers already waiting for an identity check."""
+    def __init__(self):
+        self.pending = []
+        self.task = None
+
+    async def check(self, writer):
+        future = asyncio.get_running_loop().create_future()
+        self.pending.append((writer, future))
+        if self.task is None:
+            self.task = asyncio.create_task(self.run())
+        return await future
+
+    async def run(self):
+        batch = []
+        try:
+            while self.pending:
+                batch, self.pending = self.pending, []
+                try:
+                    table = await asyncio.to_thread(read_tcp_table)
+                except OSError:
+                    table = None
+                for writer, future in batch:
+                    if not future.done():
+                        future.set_result(table is not None and same_user(writer, table))
+        finally:
+            self.task = None
+            for _, future in batch + self.pending:
+                if not future.done():
+                    future.set_result(False)
+            self.pending.clear()
+
+
+async def check_user(writer):
+    if os.name != "nt":
+        return same_user(writer)
+    loop = asyncio.get_running_loop()
+    if not hasattr(loop, "_paired_owners"):
+        loop._paired_owners = OwnerChecks()
+    return await loop._paired_owners.check(writer)
+
+
+def same_user(writer, table=None):
     """True when the program on the other end of this loopback connection runs as us."""
     try:
         peer = writer.get_extra_info("peername")
@@ -30,7 +78,7 @@ def same_user(writer):
             return False
         peer, local = tuple(peer[:2]), tuple(local[:2])
         if os.name == "nt":
-            return _windows(peer, local)
+            return _windows(peer, local, table)
         if os.path.exists("/proc/net/tcp"):
             return _linux(peer, local)
         return True  # Other development platforms: the loopback binding is the only limit.
@@ -55,6 +103,8 @@ def _api():
         kernel.CloseHandle.restype = wt.BOOL
         kernel.GetCurrentProcess.argtypes = []
         kernel.GetCurrentProcess.restype = wt.HANDLE
+        kernel.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ct.POINTER(wt.DWORD)]
+        kernel.K32EnumProcesses.argtypes = [ct.POINTER(wt.DWORD), wt.DWORD, ct.POINTER(wt.DWORD)]
         kernel.LocalFree.argtypes = [ct.c_void_p]
         kernel.LocalFree.restype = ct.c_void_p
         advapi.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ct.POINTER(wt.HANDLE)]
@@ -70,8 +120,11 @@ def _api():
 
 def _owning_pid(peer, local):
     """PID of the process whose socket is peer -> local (the client end of our connection)."""
+    return table_owner(read_tcp_table(), peer, local)
+
+
+def read_tcp_table():
     ct, wt, iphlp, _, _ = _api()
-    want = (socket.inet_aton(peer[0]), peer[1], socket.inet_aton(local[0]), local[1])
     need = 16384
     for _ in range(4):
         buf = ct.create_string_buffer(need)
@@ -84,15 +137,25 @@ def _owning_pid(peer, local):
         need = size.value + 4096
     else:
         raise OSError("The TCP table kept growing.")
-    # MIB_TCPTABLE_OWNER_PID: a DWORD count, then rows of six DWORDs. Addresses and the
-    # low 16 bits of the ports are in network byte order.
-    count = struct.unpack_from("<I", buf, 0)[0]
-    for i in range(min(count, (need - 4) // 24)):
-        _, laddr, lport, raddr, rport, pid = struct.unpack_from("<6I", buf, 4 + 24 * i)
-        row = (struct.pack("<I", laddr), socket.ntohs(lport & 0xFFFF),
-               struct.pack("<I", raddr), socket.ntohs(rport & 0xFFFF))
-        if row == want:
-            return pid
+    return buf.raw
+
+
+def table_owner(table, peer, local):
+    # Search in native code, checking both endpoints in the same complete row.
+    # Port DWORDs have two unused high bytes. Never reuse a PID across requests.
+    if len(table) < 4:
+        return None
+    count = struct.unpack_from("<I", table)[0]
+    end = 4 + 24 * count
+    if end > len(table):
+        return None
+    client = socket.inet_aton(peer[0]) + struct.pack("!H", peer[1])
+    server = socket.inet_aton(local[0]) + struct.pack("!H", local[1])
+    pos = table.find(client, 8, end)
+    while pos >= 0:
+        if (pos - 8) % 24 == 0 and table.startswith(server, pos + 8):
+            return struct.unpack_from("<I", table, pos + 16)[0]
+        pos = table.find(client, pos + 1, end)
     return None
 
 
@@ -121,10 +184,110 @@ def _process_sid(handle):
         kernel.CloseHandle(token)
 
 
-def _windows(peer, local):
+# Adapted from common/process/searcher_windows.go in the upstream source.
+# Keep the existing four-tuple TCP lookup and restrict the picker to our user.
+def process_path(pid):
+    global _own_sid
+    ct, wt, _, kernel, _ = _api()
+    if _own_sid is None:
+        _own_sid = _process_sid(kernel.GetCurrentProcess())
+    handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        if _process_sid(handle) != _own_sid:
+            return None
+        size = wt.DWORD(32768)
+        path = ct.create_unicode_buffer(size.value)
+        if kernel.QueryFullProcessImageNameW(handle, 0, path, ct.byref(size)):
+            return path.value
+    except OSError:
+        return None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def running_programs():
+    helper = HELPER
+    if os.name == "nt" and helper.is_file():
+        try:
+            data = subprocess.run([str(helper)], stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=4, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            programs = json.loads(data.stdout)
+            if isinstance(programs, list) and all(isinstance(p, str) for p in programs):
+                return sorted((p for p in programs if os.path.normcase(p) != os.path.normcase(str(helper))),
+                              key=lambda p: (os.path.basename(p).lower(), p.lower()))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    ct, wt, _, kernel, _ = _api()
+    ids = (wt.DWORD * 32768)()
+    used = wt.DWORD()
+    if not kernel.K32EnumProcesses(ids, ct.sizeof(ids), ct.byref(used)):
+        raise ct.WinError(ct.get_last_error())
+    paths = {}
+    for pid in ids[:used.value // ct.sizeof(wt.DWORD)]:
+        path = process_path(pid)
+        if path and path.lower().endswith(".exe"):
+            paths[path.lower()] = path
+    return sorted(paths.values(), key=lambda p: (os.path.basename(p).lower(), p.lower()))
+
+
+def client_pid(writer):
+    if os.name != "nt":
+        return None
+    try:
+        return _owning_pid(writer.get_extra_info("peername"), writer.get_extra_info("sockname"))
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+class ProgramMatcher:
+    """Serialize lookups on private pipes, with one native child per active filter."""
+    def __init__(self, paths):
+        self.paths = list(paths)
+        self.lock = asyncio.Lock()
+        self.child = None
+
+    async def match(self, pid):
+        async with self.lock:
+            try:
+                async with asyncio.timeout(3):
+                    if self.child is None:
+                        self.child = await asyncio.create_subprocess_exec(
+                            str(HELPER), "--filter", stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+                        self.child.stdin.write(json.dumps(self.paths).encode() + b"\n")
+                    self.child.stdin.write(str(pid).encode("ascii") + b"\n")
+                    await self.child.stdin.drain()
+                    reply = await self.child.stdout.readline()
+                    if reply not in (b"true\n", b"false\n", b"null\n"):
+                        raise ValueError("Unexpected process lookup response")
+                    return json.loads(reply)
+            except (OSError, ValueError, asyncio.CancelledError) as error:
+                # Discard the entire pipe on cancellation so a subsequent
+                # connection can never consume the previous decision.
+                await self.close()
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                return None
+
+    async def close(self):
+        child, self.child = self.child, None
+        if child:
+            child.stdin.close()
+            try:
+                await asyncio.wait_for(child.wait(), 1)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    child.kill()
+                await child.wait()
+
+
+def _windows(peer, local, table=None):
     global _own_sid
     _, _, _, kernel, _ = _api()
-    pid = _owning_pid(peer, local)
+    pid = _owning_pid(peer, local) if table is None else table_owner(table, peer, local)
     if not pid:
         return False
     if pid == os.getpid():

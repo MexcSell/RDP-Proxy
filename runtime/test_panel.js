@@ -53,10 +53,12 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   assert.equal(nodes.endFields.hidden,true);
   assert.equal(nodes.start.disabled,false);
   assert.equal(nodes.mainAddr.textContent,'All network interfaces, port 8443');
-  // Local in All programs mode: the mode is restored and the routed terminal is hidden.
+  // An older instance may still report an active virtual adapter. Never offer it for Start.
+  assert.doesNotMatch(html, /name="mode" value="all"/);
+  assert.match(html, /name="mode" value="manual"/);
   Object.assign(state,{role:'end',preferred:'end',running:true,mode:'all',main_ip:'192.0.2.1',main:'192.0.2.1:8443'});
   await vm.runInContext('refresh(true)',context);
-  assert.equal(radios.mode.value,'all');
+  assert.equal(radios.mode.value,'manual');
   assert.equal(nodes.terminal.hidden,true);
   assert.equal(nodes.check.hidden,false);
   // Speed: two readings 2 s apart, 5 MB down and 125 kB up -> 20.0 Mbps and 500 Kbps.
@@ -76,15 +78,10 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   state.running=false;
   await vm.runInContext('refresh()',context);
   assert.equal(nodes.speed.hidden,true);
-  // While Start downloads sing-box, the panel shows the progress.
-  Object.assign(state,{starting:true, progress:'Downloading sing-box: 12.0 of 31.7 MB'});
-  await vm.runInContext('starting=true; refresh()',context);
-  assert.equal(nodes.message.textContent,'Downloading sing-box: 12.0 of 31.7 MB');
-  delete state.progress;
-  await vm.runInContext('refresh()',context);
-  assert.match(nodes.message.textContent,/administrator prompt/);
+  assert.equal(nodes.legacyRoute.hidden,false);
+  assert.equal(nodes.start.disabled,true);
   // Proxy server role: Start waits for a saved proxy, and the editor opens once.
-  Object.assign(state,{running:false, starting:false, role:'', preferred:'proxy', proxy_server:null, strict:true, mode:'all'});
+  Object.assign(state,{running:false, starting:false, role:'', preferred:'proxy', packet_system:true, proxy_server:null, mode:'manual'});
   delete state.progress;
   radios.role.value='proxy';
   await vm.runInContext('starting=false; refresh()',context);
@@ -92,16 +89,165 @@ const context = vm.createContext({document:{getElementById:id=>nodes[id],querySe
   assert.equal(nodes.proxyEditor.hidden,false);
   assert.equal(nodes.inputBox.hidden,true);          // no pairing code for a proxy server
   assert.equal(nodes.addressView.hidden,true);
-  assert.equal(nodes.strictBox.hidden,false);        // All programs: strict routing choice
+  assert.equal(nodes.legacyRoute.hidden,true);
   vm.runInContext('proxyEditing=false',context);
   state.proxy_server={kind:'socks5', host:'proxy.example.com', port:1080, user:'alice', password_saved:true, direct_ips:['192.0.2.7']};
   await vm.runInContext('refresh()',context);
   assert.equal(nodes.start.disabled,false);
   assert.equal(nodes.proxyAddr.textContent,'SOCKS5 \u00b7 proxy.example.com:1080 \u00b7 alice');
   assert.equal(nodes.proxyDirect.textContent,'192.0.2.7');
+  assert.equal(nodes.systemRoute.hidden,false);
+  assert.equal(nodes.modes.hidden,true);
+  assert.match(html, /id="browserLabel">HTTP</);
+  assert.match(html, /id="manualLabel">SOCKS5</);
+  assert.match(html, /value="http_auto">HTTP or SOCKS5</);
+  assert.match(html, /value="packet">Packet routing \(WinDivert\)</);
+  assert.match(html, /value="ethernet">Virtual Ethernet \(persistent\)</);
+  assert.equal(nodes.backendBox.hidden,true); // Older servers keep packet routing.
+  state.proxy_server.kind='http';
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.modes.hidden,false);
+  assert.equal(nodes.systemRoute.hidden,false);
+  state.proxy_server.kind='http_auto';
+  radios.mode.value='browser';
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.systemRoute.hidden,false);
+  assert.equal(nodes.modes.hidden,true);
+  assert.equal(nodes.transport.value,'tcp');
+  assert.match(nodes.proxyAddr.textContent,/HTTP or SOCKS5/);
+  assert.match(nodes.transportHelp.textContent,/HTTP CONNECT/);
+  assert.equal(nodes.start.disabled,false);
+  // Routing and proxy type are independent. Changing the backend should
+  // survive a status refresh before Start and always switch with Stop.
+  const requests=[];
+  const originalFetch=context.fetch;
+  context.fetch=async (url,options)=>{
+    if (url==='/api/start') requests.push(JSON.parse(options.body));
+    return {ok:true,json:async()=>state};
+  };
+  state.backend_options=true;
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.backendBox.hidden,false);
+  assert.equal(nodes.backend.value,'packet');
+  assert.equal(nodes.backend.disabled,false);
+  nodes.backend.value='ethernet';
+  nodes.backend.onchange();
+  state.backend='packet';
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.backend.value,'ethernet');
+  assert.match(nodes.backendHelp.textContent,/keep it installed/);
+  await nodes.start.onclick();
+  assert.equal(requests.at(-1).mode,'manual');
+  assert.equal(requests.at(-1).backend,'ethernet');
+  Object.assign(state,{running:true,role:'proxy',mode:'all',backend:'ethernet'});
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.backend.value,'ethernet');
+  assert.equal(nodes.backend.disabled,true);
+  assert.equal(nodes.transport.disabled,true);
+  Object.assign(state,{running:false,mode:'manual'});
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.backend.disabled,false);
+  nodes.editProxy.onclick();
+  assert.equal(nodes.proxyKind.value,'http_auto');
+  assert.equal(nodes.protocolHelp.hidden,false);
+  nodes.proxyKind.value='http';
+  nodes.proxyKind.onchange();
+  assert.equal(nodes.protocolHelp.hidden,true);
+  nodes.cancelProxy.onclick();
+  state.proxy_server.kind='http';
+  radios.mode.value='browser';
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.backendBox.hidden,true);
+  assert.equal(nodes.manualLabel.textContent,'All programs');
+  await nodes.start.onclick();
+  assert.equal(requests.at(-1).mode,'browser');
+  assert.equal('backend' in requests.at(-1),false);
+  radios.mode.value='manual';
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.backendBox.hidden,false);
+  assert.equal(nodes.backend.value,'ethernet');
+  nodes.backend.value='packet';
+  nodes.backend.onchange();
+  await nodes.start.onclick();
+  assert.equal(requests.at(-1).backend,'packet');
+  state.proxy_server.kind='socks5';
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.backendBox.hidden,false);
+  assert.equal(nodes.transport.disabled,false);
+  state.backend_options=false;
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.backendBox.hidden,true);
+  await nodes.start.onclick();
+  assert.equal('backend' in requests.at(-1),false);
+  context.fetch=originalFetch;
+  radios.mode.value='manual';
+  state.proxy_server.kind='socks5';
   vm.runInContext('openProxyEditor()',context);
   assert.equal(nodes.proxyPassword.value,'');        // the saved password is never filled in
   assert.match(nodes.proxyPassword.placeholder,/leave blank to keep/);
   assert.equal(nodes.start.disabled,true);           // not while the editor is open
-  console.log('Panel status compatibility and cancellation controls tests passed.');
+  state.traffic={tcp:"proxy",udp:"block",program_mode:"all",programs:"",ip_mode:"all",ips:"",egress:"auto"};
+  state.programs=["C:\\Apps\\test.exe", "C:\\Apps\\other.exe", "c:\\apps\\test.exe"];
+  context.document.createElement=()=>({append(...items){this.box=items[0];this.textContent=items[2].textContent;}});
+  Object.assign(nodes.programList,{
+    replaceChildren(){this.children=[];}, append(row){this.children.push(row);},
+    querySelectorAll(){return this.children.map(row=>row.box).filter(box=>box.checked);}
+  });
+  Object.assign(nodes.programPicker,{showModal(){this.open=true;},close(){this.open=false;}});
+  await vm.runInContext('proxyEditing=false; refresh()',context);
+  assert.equal(nodes.transport.value,"tcp");
+  nodes.transport.value="udp";
+  nodes.transport.onchange();
+  assert.equal(nodes.tcp.value,"block");
+  assert.equal(nodes.udp.value,"proxy");
+  assert.equal(nodes.start.disabled,false);
+  assert.equal(nodes.start.textContent,"Save and start proxy");
+  nodes.transport.value="both";
+  nodes.transport.onchange();
+  assert.equal(nodes.tcp.value,"proxy");
+  assert.equal(nodes.udp.value,"proxy");
+  state.packet_system=false;
+  await vm.runInContext("refresh()",context);
+  assert.equal(nodes.start.disabled,true);
+  assert.match(nodes.startReason.textContent,/older copy/);
+  state.packet_system=true;
+  nodes.transport.value="tcp";
+  nodes.transport.onchange();
+  await nodes.pickPrograms.onclick();
+  assert.equal(nodes.programPicker.open,true);
+  assert.equal(nodes.programList.children.length,2);
+  nodes.programSearch.value="other";
+  nodes.programSearch.oninput();
+  assert.equal(nodes.programList.children[0].hidden,true);
+  nodes.programList.children[1].box.checked=true;
+  nodes.usePrograms.onclick();
+  assert.equal(nodes.program_mode.value,"only");
+  assert.equal(nodes.programs.value,state.programs[1]);
+  assert.equal(nodes.start.disabled,true);
+  state.running=true;
+  state.role='proxy';
+  await vm.runInContext('refresh()',context);
+  assert.equal(nodes.downloads.hidden,false);
+  const calls=[];
+  context.fetch=async (url,options)=>{
+    if (url!='/api/downloads') return {ok:true,json:async()=>state};
+    const data=JSON.parse(options.body);
+    calls.push(data);
+    return {ok:true,json:async()=>data.action==='start'?{id:'testjob1'}:[]};
+  };
+  Object.assign(nodes.jobs,{replaceChildren(){}});
+  nodes.downloads.open=true;
+  nodes.fileUrl.value='https://example.com/file.zip';
+  nodes.filePriority.value='high';
+  nodes.fileLimit.value='512';
+  await nodes.addJob.onclick();
+  assert.equal(calls[0].action,'start');
+  assert.equal(calls[0].priority,'high');
+  assert.equal(calls[0].limit,'512');
+  assert.equal(calls[1].action,'list');
+  assert.equal(nodes.fileUrl.value,'');
+  console.log('Panel status, protocol and routing choices, program picker and cancellation tests passed.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
+
+
+

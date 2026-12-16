@@ -20,8 +20,8 @@ class FakeProxy:
 class PanelTest(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_pending_start(self):
         proxy = FakeProxy()
-        panel = Panel.__new__(Panel)
-        panel.proxy, panel.preferred, panel.start_task = proxy, 'end', None
+        panel = Panel(proxy, asyncio.get_running_loop(), 'end')
+        self.addCleanup(panel.server_close)
         start = asyncio.create_task(panel.action('/api/start', {'role':'end'}))
         await proxy.entered.wait()
         try:

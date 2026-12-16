@@ -11,7 +11,7 @@ small{display:block;font-weight:400;color:#52626b;margin:2px 0 0 21px;font-size:
 textarea,select,input[type=password],input[type=text]{margin:4px 0 8px;display:block;width:100%;border:1px solid #aabbb9;border-radius:6px;padding:6px 8px;font:13px/1.4 ui-monospace,Consolas,monospace;resize:vertical}
 .row{padding:5px 0;border-bottom:1px solid #e0e5e4;font-size:13px;flex-wrap:wrap}.row span,#stats,footer{color:#516368}.row strong,code{font-family:ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
 .actions{margin-top:10px;justify-content:flex-start;flex-wrap:wrap;gap:8px}
-button{color:#fff;background:#116a56;border:1px solid transparent;border-radius:6px;cursor:pointer;font-family:inherit;font-weight:600;font-size:13px;line-height:1.25;padding:7px 12px}button:hover:enabled{filter:brightness(.91)}button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #398dd1;outline-offset:2px}button:disabled{opacity:.46;cursor:default}
+button{color:#fff;background:#116a56;border:1px solid transparent;border-radius:6px;cursor:pointer;font-family:inherit;font-weight:600;font-size:13px;line-height:1.25;padding:7px 12px}button:hover:enabled{filter:brightness(.91)}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #398dd1;outline-offset:2px}button:disabled{opacity:.46;cursor:default}
 .stop,.secondary{background:#fff;color:#344c52;border-color:#adc1bc}.stop:enabled{color:#953b2a;border-color:#c79788}
 #pairBox,#secretBox{margin-top:8px}
 .message{background:#eaf5f0;color:#174e40;padding:7px 10px;border-radius:6px;font-size:13px;line-height:1.4;margin:10px 0 0}.message.error{background:#fbece7;color:#813521}
@@ -25,9 +25,30 @@ code{background:#eff3f3;padding:1px 4px;border-radius:3px;font-size:.94em}
 footer{align-items:baseline;font-size:12px}footer .link{font-size:12px;background:transparent;color:#254f49;padding:4px;text-decoration:underline}
 [hidden]{display:none!important}
 .check{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 6px;margin-top:8px;font-size:13px;font-weight:600;cursor:pointer}.check input{accent-color:#12755e;margin:0}.check small{margin:0;flex-basis:100%;padding-left:19px}
-.fields{display:grid;grid-template-columns:7.5em 1fr 6em;gap:0 8px}.fields.two{grid-template-columns:1fr 1fr}
-#proxyEditor{margin-top:8px;padding:8px 10px;background:#f1f4f4;border-radius:7px}#proxyEditor .address-controls{margin-top:0}
+.fields{display:grid;grid-template-columns:10.5em minmax(0,1fr) 6em;gap:0 8px}.fields.two{grid-template-columns:1fr 1fr}
+#proxyEditor{margin:8px 0 10px;padding:8px 10px;background:#f1f4f4;border-radius:7px}#proxyEditor .address-controls{margin-top:0}
+#proxyView{margin-bottom:10px}
+#systemRoute{font-size:13px;line-height:1.4;margin:8px 0}
+#routingOptions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:0 14px}
+#routingOptions small,#protocolHelp{margin:0 0 10px;line-height:1.4}
+#routingOptions select{margin-bottom:4px}
 select{background:#fff;font-family:inherit}
-@media(max-width:480px){.choices{grid-template-columns:1fr}footer{flex-wrap:wrap}}
+@media(max-width:480px){.choices,.fields,.fields.two{grid-template-columns:1fr}footer{flex-wrap:wrap}}
 #secret{word-break:break-all}
 .message{max-height:10em;overflow:auto}
+#trafficBox{margin:0 0 10px;background:#f7faf9}
+#trafficFields{margin:10px 0 0}
+.policyGrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;font-weight:600}
+#pickPrograms{padding:2px 13px;font-size:16px;letter-spacing:2px}
+#programPicker{width:min(92vw,600px);border:1px solid #adc1bc;padding:18px;border-radius:12px;color:inherit}
+#programPicker::backdrop{background:rgba(16,32,40,.35)}
+#programPicker h2{margin:0 0 10px;font-size:18px}
+#programList{max-height:48vh;overflow:auto}
+#programList label{display:block;overflow-wrap:anywhere;padding:8px 4px;border-bottom:1px solid #e0e5e4;cursor:pointer}
+#programList input{margin-right:8px;accent-color:#12755e}
+#programList label:hover{background:#edf7f2}
+#jobs{max-height:38vh;overflow:auto}
+.job{border-top:1px solid #cfdbda;padding:9px 0;font-size:13px}
+.job strong,.job code{display:block;overflow-wrap:anywhere}
+.job button{margin:6px 6px 0 0;padding:4px 10px;font-size:12px}
+.job p,#jobsNotice{font-size:12px;color:#516368}

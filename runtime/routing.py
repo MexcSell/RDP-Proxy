@@ -2,13 +2,16 @@
 import asyncio
 import contextlib
 import ipaddress
+import time
+from http_cache import HttpCache, MAX_ENTRY
 import socket
 import struct
 from urllib.parse import urlsplit
 
 import h11
 
-from peer import same_user
+from peer import check_user
+from traffic import TrafficPolicy
 
 HOST = "127.0.0.1"
 PORT = 18768
@@ -67,6 +70,13 @@ def parse_target(req):
     return u, port
 
 
+def require_download_route(method, host, port, via_main, direct_ips):
+    address = ipaddress.IPv4Address(host)
+    if (method != b"CONNECT" or port != 443 or not via_main or host in direct_ips
+            or not address.is_global or address.is_multicast or address.is_reserved):
+        raise ValueError("The download requires an active proxy route to a public IPv4 address.")
+
+
 async def socks_stream(host, port, socks_port, auth):
     r, w = await asyncio.open_connection(HOST, socks_port)
     try:
@@ -100,20 +110,36 @@ async def copy_stream(reader, writer):
         writer.write_eof()
 
 
-async def copy_http_body(source, reader, dest, writer):
+async def copy_http_body(source, reader, dest, writer, capture=False):
+    saved = bytearray() if capture else None
     while True:
         item = await event(source, reader)
         if isinstance(item, h11.EndOfMessage):
             await write(writer, dest.send(h11.EndOfMessage()))
-            return
+            return bytes(saved) if saved is not None and not item.headers else None
         if not isinstance(item, h11.Data):
             raise ValueError("Incomplete HTTP body")
+        if saved is not None:
+            if len(saved) + len(item.data) > MAX_ENTRY:
+                saved = None
+            else:
+                saved.extend(item.data)
         await write(writer, dest.send(item))
 
 
-async def forward_http(req, target, client, cr, cw, rr, rw):
+async def send_cached(client, cw, entry):
+    await write(cw, client.send(h11.Response(status_code=200, reason=b"OK", headers=entry.outgoing())))
+    if entry.body:
+        await write(cw, client.send(h11.Data(data=entry.body)))
+    await write(cw, client.send(h11.EndOfMessage()))
+
+
+async def forward_http(req, target, client, cr, cw, rr, rw, cache=None, key=None, stale=None):
+    started = time.monotonic()
     upstream = h11.Connection(h11.CLIENT)
     headers = [(k,v) for k,v in clean(req.headers) if k not in (b"host", b"expect")]
+    if stale:
+        headers.append((b"if-none-match", stale.etag))
     if any(k == b"transfer-encoding" for k,v in req.headers):
         headers.append((b"transfer-encoding", b"chunked"))
     headers.extend([(b"connection", b"close"), (b"host", target.netloc.encode("ascii"))])
@@ -131,9 +157,15 @@ async def forward_http(req, target, client, cr, cw, rr, rw):
             resp = await event(upstream, rr)
         if not isinstance(resp, h11.Response):
             raise OSError("Missing HTTP response")
+        if stale and resp.status_code == 304:
+            return await send_cached(client, cw, cache.refresh(key, stale, clean(resp.headers), started))
+        if stale:
+            cache.entries.pop(key, None)
         await write(cw, client.send(h11.Response(status_code=resp.status_code, reason=resp.reason,
                    headers=clean(resp.headers) + [(b"connection", b"close")])))
-        await copy_http_body(upstream, rr, client, cw)
+        data = await copy_http_body(upstream, rr, client, cw, key is not None and resp.status_code == 200)
+        if data is not None:
+            cache.store(key, clean(resp.headers), data, started)
 
     body = asyncio.create_task(copy_http_body(client, cr, upstream, rw))
     reply = asyncio.create_task(response())
@@ -155,6 +187,9 @@ class WebRoutes:
         self.via_main = False
         self.direct_ips = ()
         self.clients = set()
+        self.policy = TrafficPolicy()
+        self.cache = HttpCache()
+        self.backend = None
 
     async def listen(self):
         if self.server is None:
@@ -176,6 +211,7 @@ class WebRoutes:
         task.add_done_callback(finished)
 
     async def switch(self, on):
+        self.cache.reset()
         self.via_main = on
         tasks = list(self.clients)
         for t in tasks:
@@ -184,17 +220,20 @@ class WebRoutes:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close(self):
-        if self.server is not None:
-            self.server.close()
-            await self.server.wait_closed()
-            self.server = None
+        server, self.server = self.server, None
+        if server is not None:
+            server.close()
+            if hasattr(server, "abort_clients"):
+                server.abort_clients()
         await self.switch(False)
+        if server is not None:
+            await server.wait_closed()
 
     async def serve(self, cr, cw):
         rw = None
         client = h11.Connection(h11.SERVER)
         try:
-            if not same_user(cw):
+            if not await check_user(cw):
                 # Other Windows users on this PC may not use the tunnel or read the PAC script.
                 await write(cw, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
@@ -208,7 +247,7 @@ class WebRoutes:
                     if host not in allowed or req.target.split(b"?",1)[0] not in (b"/windows.pac", b"/mumu.pac"):
                         await write(cw, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         return
-                    data = pac(host, self.direct_ips)
+                    data = pac(host, () if self.policy.tcp == "block" else self.direct_ips)
                     await write(cw, b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
                                 b"Cache-Control: no-store\r\nConnection: close\r\nContent-Length: " +
                                 str(len(data)).encode() + b"\r\n\r\n" + data)
@@ -217,10 +256,39 @@ class WebRoutes:
                 if any(k == b"upgrade" for k, v in req.headers):
                     raise ValueError("Upgrades use the direct route")
                 host = target.hostname
-                if self.via_main and host.rstrip(".").lower() not in self.direct_ips:
-                    rr, rw = await socks_stream(host, port, self.socks_port, self.socks_auth)
+                if self.via_main:
+                    action = self.policy.route("tcp", host, await self.policy.identify(cw))
                 else:
+                    action = "block" if self.policy.tcp == "block" or self.policy.egress == "astrill" else "direct"
+                if action == "block":
+                    await write(cw, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    return
+                via_proxy = action == "proxy" and host.rstrip(".").lower() not in self.direct_ips
+                if any(k == b"x-paired-download" for k, _ in req.headers):
+                    try:
+                        require_download_route(req.method, host, port, via_proxy, self.direct_ips)
+                    except ValueError:
+                        await write(cw, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        return
+                key, stale = self.cache.begin(req, via_proxy)
+                if stale and stale.current_age() < stale.ttl and self.policy.egress != "astrill":
+                    return await send_cached(client, cw, stale)
+                if stale and not stale.etag:
+                    stale = None
+                integrated = via_proxy and self.backend is not None
+                if via_proxy and not integrated:
+                    rr, rw = await socks_stream(host, port, self.socks_port, self.socks_auth)
+                elif not via_proxy:
                     rr, rw = await asyncio.open_connection(host, port)
+            if integrated:
+                if req.method != b"CONNECT":
+                    async def forward(stream):
+                        await forward_http(req, target, client, cr, cw, stream, stream, self.cache, key, stale)
+                    return await self.backend.web_connect(cr, cw, host, port, None, forward)
+                async def ready():
+                    await write(cw, client.send(h11.Response(status_code=200, reason=b"Connection Established", headers=[])))
+                    return client.trailing_data[0]
+                return await self.backend.web_connect(cr, cw, host, port, ready)
             if req.method == b"CONNECT":
                 await write(cw, client.send(h11.Response(status_code=200, reason=b"Connection Established", headers=[])))
                 extra, _ = client.trailing_data
@@ -230,7 +298,7 @@ class WebRoutes:
                     group.create_task(copy_stream(cr, rw))
                     group.create_task(copy_stream(rr, cw))
             else:
-                await forward_http(req, target, client, cr, cw, rr, rw)
+                await forward_http(req, target, client, cr, cw, rr, rw, self.cache, key, stale)
         except Exception:
             if client.our_state is h11.SEND_RESPONSE:
                 with contextlib.suppress(OSError, RuntimeError, h11.ProtocolError):

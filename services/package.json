@@ -1,0 +1,23 @@
+{
+  "name": "paired-download-services",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test service.test.mjs",
+    "start": "node server.mjs",
+    "worker": "node worker.mjs"
+  },
+  "dependencies": {
+    "bullmq": "6.7.14",
+    "ioredis": "6.2.0",
+    "pg": "8.23.1",
+    "ws": "8.23.2"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3"
+  }
+}

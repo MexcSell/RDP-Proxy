@@ -16,6 +16,7 @@ from pathlib import Path
 import adapters
 import tun
 from proxy import Proxy
+from routing import require_download_route
 from split_app import SplitProxy
 
 
@@ -45,8 +46,10 @@ class FakeHelper:
 
     def run(self, port, nonce):
         self.socket = socket.create_connection(("127.0.0.1", port))
-        stream = self.socket.makefile("rwb")
+        with self.socket, self.socket.makefile("rwb") as stream:
+            self.exchange(stream, nonce)
 
+    def exchange(self, stream, nonce):
         def tell(message):
             stream.write(json.dumps(message).encode() + b"\n")
             stream.flush()
@@ -185,7 +188,7 @@ class TunTest(unittest.IsolatedAsyncioTestCase):
         text = adapters.refusal([ASTRILL_DISABLED])
         self.assertIn('"Astrill Tunnel"', text)
         self.assertIn("is disabled", text)
-        self.assertIn("Edge & Chrome", text)
+        self.assertIn("HTTP", text)
         self.assertIn("disabled or not working", adapters.refusal([{**ASTRILL, "problem": 10}]))
 
     def test_vanished_adapters_are_named(self):
@@ -215,6 +218,26 @@ class TunTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapters.report([{"id": None}], [], "x"), "")
         self.assertEqual(adapters.risky([ASTRILL_DISABLED]), [ASTRILL_DISABLED])
         self.assertEqual(adapters.snapshot(lambda: [WIFI]), [WIFI])
+
+    def test_tunnel_launch_requires_exclusive_wintun_and_known_inventory(self):
+        self.assertIsNone(adapters.launch_refusal([OWN, WIFI, TAP_DISABLED]))
+        self.assertIn('Windows could not', adapters.launch_refusal(None))
+        self.assertIn('Windows could not', adapters.launch_refusal([{'id': None}]))
+        self.assertIn('Astrill Tunnel', adapters.launch_refusal([OWN, ASTRILL]))
+        self.assertIn('Old VPN Tunnel', adapters.launch_refusal([HIDDEN]))
+
+    def test_download_gateway_requires_active_non_bypass_route(self):
+        require_download_route(b"CONNECT", "1.1.1.1", 443, True, ())
+        for args in (
+            (b"CONNECT", "1.1.1.1", 443, False, ()),
+            (b"CONNECT", "1.1.1.1", 443, True, ("1.1.1.1",)),
+            (b"GET", "1.1.1.1", 443, True, ()),
+            (b"CONNECT", "1.1.1.1", 80, True, ()),
+            (b"CONNECT", "169.254.169.254", 443, True, ()),
+            (b"CONNECT", "224.0.0.1", 443, True, ()),
+        ):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                require_download_route(*args)
 
     async def test_refused_start_names_the_adapter(self):
         mode = tun.TunMode(launcher=FakeHelper("refuses"))
@@ -343,3 +366,4 @@ class TunTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

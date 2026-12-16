@@ -3,6 +3,7 @@ import asyncio
 import base64
 import socket
 import struct
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -11,6 +12,7 @@ from pathlib import Path
 import tun
 from proxy import Proxy
 from routing import socks_stream
+from traffic import TrafficPolicy
 from split_app import SplitProxy
 from test_tun import FakeHelper
 from upstream import Upstream
@@ -221,9 +223,35 @@ class ProxyServerTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "could not be reached"):
             await self.local("socks5", port, "", "")
 
-    async def associate(self, p, socks_port):
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows TCP ownership")
+    async def test_per_app_login_and_program_filter(self):
+        from peer import running_programs
+        paths = await asyncio.to_thread(running_programs)
+        self.assertIn(sys.executable.casefold(), [path.casefold() for path in paths])
+        server = FakeSocks5()
+        p, port = await self.local("socks5", await server.start(), "alice", "secret")
+        try:
+            p.policy = TrafficPolicy(program_mode="only", programs=sys.executable, udp="block")
+            r, w = await socks_stream("127.0.0.1", self.echo_port, port, p.app_auth)
+            w.write(b"hello")
+            self.assertEqual(await asyncio.wait_for(r.readexactly(5), 5), b"hello")
+            w.close()
+            self.assertIn((1, "127.0.0.1", self.echo_port), server.targets)
+            _, w, reply = await self.associate(p, port, p.app_auth)
+            self.assertEqual(reply[1], 2)
+            w.close()
+            await p.policy.close()
+            p.policy = TrafficPolicy(tcp="block")
+            with self.assertRaises(OSError):
+                await socks_stream("127.0.0.1", self.echo_port, port, p.app_auth)
+            self.assertEqual(server.targets.count((1, "127.0.0.1", self.echo_port)), 1)
+        finally:
+            await p.stop()
+            await server.stop()
+
+    async def associate(self, p, socks_port, login=None):
         r, w = await asyncio.open_connection("127.0.0.1", socks_port)
-        user, password = p.socks_auth
+        user, password = login or p.socks_auth
         w.write(b"\x05\x01\x02")
         self.assertEqual(await r.readexactly(2), b"\x05\x02")
         w.write(b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password)
@@ -238,7 +266,8 @@ class ProxyServerTest(unittest.IsolatedAsyncioTestCase):
         echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); echo.bind(("127.0.0.1", 0)); echo.setblocking(False)
         client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); client.bind(("127.0.0.1", 0)); client.setblocking(False)
         try:
-            r, w, reply = await self.associate(p, socks_port)
+            p.policy = TrafficPolicy(ip_mode="only", ips="127.0.0.1")
+            r, w, reply = await self.associate(p, socks_port, p.app_auth)
             self.assertEqual(reply[1], 0)
             relay = ("127.0.0.1", int.from_bytes(reply[8:10], "big"))
             header = b"\0\0\0\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", echo.getsockname()[1])
@@ -268,7 +297,7 @@ class ProxyServerTest(unittest.IsolatedAsyncioTestCase):
         p, socks_port = await self.local("socks5", await server.start(), "alice", "secret")
         try:
             r, w, reply = await self.associate(p, socks_port)
-            self.assertEqual(reply[1], 0)        # Edge & Chrome: any relay address is fine
+            self.assertEqual(reply[1], 0)        # HTTP: any relay address is fine
             w.close()
             p.pin_upstream = True                # All programs: only upstream.ips avoid the adapter
             r, w, reply = await self.associate(p, socks_port)
@@ -292,6 +321,91 @@ class ProxyServerTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ProxySettingsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_previous_desktop_helper_request_is_refused(self):
+        import json
+        import sys
+
+        result = asyncio.get_running_loop().create_future()
+
+        async def previous_client(reader, writer):
+            try:
+                hello = json.loads(await reader.readline())
+                writer.write(b'{"config":{}}\n')
+                await writer.drain()
+                result.set_result((hello, json.loads(await reader.readline())))
+            except Exception as exc:
+                result.set_exception(exc)
+            finally:
+                writer.close()
+
+        async with await asyncio.start_server(previous_client, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            helper = Path(__file__).with_name("tun_helper.py")
+            process = await asyncio.create_subprocess_exec(sys.executable, "-I", str(helper), str(port), "test")
+            async with asyncio.timeout(10):
+                self.assertEqual(await process.wait(), 0)
+                hello, reply = await result
+                self.assertEqual(hello, {"hello": "test"})
+                self.assertIn("disabled", reply["error"])
+
+    async def test_manual_route_connects_without_adapter_or_windows_proxy_changes(self):
+        upstream = FakeSocks5()
+        port = await upstream.start()
+        p = SplitProxy(self.path, native=object(), local_port=0)
+        p.routes.port = 0
+        p.proxy_settings = p.validate_proxy("socks5", "127.0.0.1", str(port), "alice", "secret", "")
+        async def echo(reader, writer):
+            writer.write(await reader.readexactly(4))
+            await writer.drain()
+            writer.close()
+        server = await asyncio.start_server(echo, "127.0.0.1", 0)
+        target = server.sockets[0].getsockname()[1]
+        try:
+            with unittest.mock.patch("subprocess.Popen", side_effect=AssertionError("unexpected launch")):
+                result = await p.start("proxy", mode="manual")
+                self.assertEqual(result["mode"], "manual")
+                reader, writer = await asyncio.open_connection("127.0.0.1", p.routes.port)
+                try:
+                    authority = f"127.0.0.1:{target}"
+                    writer.write(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
+                    async with asyncio.timeout(5):
+                        self.assertIn(b"200", await reader.readuntil(b"\r\n\r\n"))
+                        writer.write(b"ping")
+                        self.assertEqual(await reader.readexactly(4), b"ping")
+                    self.assertIn((1, "127.0.0.1", target), upstream.targets)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                await p.stop()
+                self.assertEqual(SplitProxy(self.path, native=object()).status()["mode"], "manual")
+            if sys.platform == "win32":
+                await p.configure_traffic(dict(program_mode="exclude", programs=sys.executable))
+                await p.start("proxy", mode="manual")
+                reader, writer = await asyncio.open_connection("127.0.0.1", p.routes.port)
+                writer.write(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\nping".encode())
+                async with asyncio.timeout(5):
+                    self.assertIn(b"200", await reader.readuntil(b"\r\n\r\n"))
+                    self.assertEqual(await reader.readexactly(4), b"ping")
+                writer.close()
+                await writer.wait_closed()
+                self.assertEqual(upstream.targets.count((1, "127.0.0.1", target)), 1)
+                await p.stop()
+            await p.configure_traffic(dict(tcp="block"))
+            await p.start("proxy", mode="manual")
+            for running in (True, False):
+                if not running:
+                    await p.stop()
+                reader, writer = await asyncio.open_connection("127.0.0.1", p.routes.port)
+                writer.write(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
+                self.assertIn(b"403", await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5))
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            await p.shutdown()
+            server.close()
+            await server.wait_closed()
+            await upstream.stop()
+
     async def asyncSetUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.path = Path(self.folder.name)
@@ -413,3 +527,4 @@ class ProxySettingsTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

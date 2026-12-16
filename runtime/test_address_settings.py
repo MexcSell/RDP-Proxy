@@ -63,8 +63,22 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             p = SplitProxy(Path(folder), native=object())
             self.assertEqual(p.status()["mode"], "browser")
-            with self.assertRaisesRegex(ValueError, "Edge & Chrome or All programs"):
+            with self.assertRaisesRegex(ValueError, "HTTP or SOCKS5"):
                 asyncio.run(p.start("end", mode="everything"))
+
+    def test_legacy_route_never_starts_the_adapter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / "preferences.json").write_text('{"role":"end","mode":"all"}')
+            p = SplitProxy(path, native=object())
+            self.assertEqual(p.status()["mode"], "manual")
+            self.assertIn("All programs", p.status()["last"])
+            for role in ("end", "proxy"):
+                with self.assertRaisesRegex(ValueError, "All programs"):
+                    asyncio.run(p.start(role, mode="all"))
+            self.assertIsNone(p.listener)
 
 if __name__ == '__main__':
     unittest.main()
+
+

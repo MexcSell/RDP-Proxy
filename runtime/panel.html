@@ -7,37 +7,88 @@
 <fieldset id="roles"><legend>This computer</legend><div class="choices">
 <label><input type="radio" name="role" value="main">Host<small>Shares its connection</small></label>
 <label><input type="radio" name="role" value="end" checked>Local<small>Uses the Host</small></label>
-<label><input type="radio" name="role" value="proxy">Proxy server<small>SOCKS5 or HTTP proxy</small></label>
+<label><input type="radio" name="role" value="proxy">Proxy server<small>HTTP or SOCKS5</small></label>
 </div></fieldset>
 <div id="mainFields" hidden><div class="row"><span>Host listener</span><strong id="mainAddr"></strong></div>
 <div id="pairBox" hidden><button class="secondary" id="reveal">Show pairing code</button>
 <div id="secretBox" hidden><label for="secret">Share privately with Local</label>
 <textarea id="secret" readonly rows="2" spellcheck="false"></textarea><button class="secondary" id="copy">Copy pairing code</button></div></div></div>
 <div id="endFields">
-<fieldset id="modes"><legend>Route</legend><div class="choices">
-<label><input type="radio" name="mode" value="browser" checked>Edge &amp; Chrome<small>Browsers that use the Windows proxy</small></label>
-<label><input type="radio" name="mode" value="all">All programs<small>All TCP and UDP traffic (admin approval)</small></label>
-</div>
-<label class="check" id="strictBox" hidden><input type="checkbox" id="strict" checked><span>Strict routing</span><small>Blocks DNS and IPv6 leaks. Turn it off if an emulator such as MuMu Player has no network.</small></label>
-</fieldset>
-<div id="inputBox"><label for="pair">Host pairing code</label>
-<input id="pair" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the code from the Host"></div>
-<div id="addressView"><div class="row"><span>Host IP</span><strong id="viaAddr"></strong></div>
-<div class="row"><span>Direct IP</span><strong id="directAddr"></strong></div>
-<div class="address-controls"><button class="secondary" id="editAddresses" disabled>Edit addresses</button><small id="editHint">Stop the proxy to change addresses.</small></div></div>
 <div id="proxyView" hidden><div class="row"><span>Proxy server</span><strong id="proxyAddr"></strong></div>
 <div class="row"><span>Direct IP</span><strong id="proxyDirect"></strong></div>
+<p id="upstreamHealth" hidden></p>
 <div class="address-controls"><button class="secondary" id="editProxy" disabled>Edit proxy</button><small id="proxyHint">Stop the proxy to change it.</small></div></div>
 <div id="proxyEditor" hidden>
-<div class="fields"><div><label for="proxyKind">Type</label><select id="proxyKind"><option value="socks5">SOCKS5</option><option value="http">HTTP</option></select></div>
+<div class="fields"><div><label for="proxyKind">Proxy protocol</label><select id="proxyKind" aria-describedby="protocolHelp"><option value="socks5">SOCKS5</option><option value="http">HTTP</option><option value="http_auto">HTTP or SOCKS5</option></select></div>
 <div><label for="proxyHost">Proxy IP or name</label><input type="text" id="proxyHost" spellcheck="false" autocomplete="off" maxlength="253" placeholder="203.0.113.5"></div>
 <div><label for="proxyPort">Port</label><input type="text" id="proxyPort" inputmode="numeric" spellcheck="false" autocomplete="off" maxlength="5" placeholder="1080"></div></div>
+<small id="protocolHelp" hidden>Use this option if the same server and port support both protocols. The app tries HTTP CONNECT first and can retry over SOCKS5 if setup fails.</small>
 <div class="fields two"><div><label for="proxyUser">User name</label><input type="text" id="proxyUser" spellcheck="false" autocomplete="off" maxlength="255" placeholder="Optional"></div>
 <div><label for="proxyPassword">Password</label><input type="password" id="proxyPassword" spellcheck="false" autocomplete="new-password" maxlength="255" placeholder="Optional"></div></div>
 <label for="proxyDirectIps">Direct IP (It does not go through the proxy.)</label>
 <textarea id="proxyDirectIps" rows="2" spellcheck="false" maxlength="1500" placeholder="Optional · one IPv4 address per line"></textarea>
 <div class="address-controls"><button id="saveProxy">Save proxy</button><button class="secondary" id="cancelProxy">Cancel</button></div>
 </div>
+<fieldset id="modes"><legend>Route</legend><div class="choices">
+<label><input type="radio" name="mode" value="browser" checked><span id="browserLabel">HTTP</span><small>Changes the Windows browser proxy while active</small></label>
+<label><input type="radio" name="mode" value="manual"><span id="manualLabel">SOCKS5</span><small id="manualHint">Use the local SOCKS5 listener</small></label>
+</div>
+<small id="legacyRoute" hidden>An older copy is running. Exit the program and reopen it to use SOCKS5.</small>
+</fieldset>
+<p id="systemRoute" hidden><strong id="systemTitle">All programs</strong> · Run as administrator. New public IPv4 connections use the proxy. LAN and Direct IPs stay local.</p>
+<div id="routingOptions">
+<div id="backendBox" hidden>
+<label for="backend">Windows routing</label>
+<select id="backend" aria-describedby="backendHelp">
+<option value="packet">Packet routing (WinDivert)</option>
+<option value="ethernet">Virtual Ethernet (persistent)</option>
+</select>
+<small id="backendHelp"></small>
+</div>
+<div id="transportBox" hidden>
+<label for="transport">Application traffic</label>
+<select id="transport" aria-describedby="transportHelp">
+<option value="both">TCP + UDP</option><option value="tcp">TCP only</option>
+<option value="udp">UDP only</option><option value="custom" disabled>Choose a protocol</option>
+</select>
+<small id="transportHelp"></small>
+</div>
+</div>
+<details id="trafficBox" hidden><summary>TCP, UDP and traffic filters</summary>
+<fieldset id="trafficFields">
+<div class="policyGrid">
+<label>TCP<select id="tcp"><option value="proxy">Proxy</option><option value="direct">Direct</option><option value="block">Block</option></select></label>
+<label>UDP · SOCKS5<select id="udp"><option value="proxy">Proxy</option><option value="direct">Direct</option><option value="block">Block</option></select></label>
+</div>
+<label for="egress">Upstream connection</label>
+<select id="egress"><option value="auto">Automatic · follow Windows routes</option><option value="astrill">Require Astrill VPN</option></select>
+<p>Require Astrill closes this app’s upstream connections if the VPN route disappears. Direct traffic and local DNS still use Windows routing.</p>
+<div class="row"><label for="program_mode">Program filter</label>
+<button id="pickPrograms" type="button" class="secondary" title="Select running programs" aria-label="Select running programs">...</button></div>
+<select id="program_mode"><option value="all">All programs using the proxy</option><option value="only">Proxy only selected programs</option><option value="exclude">Exclude selected programs</option></select>
+<textarea id="programs" rows="2" spellcheck="false" aria-label="Executable paths" placeholder="One full .exe path per line"></textarea>
+<label for="ip_mode">IP filter</label>
+<select id="ip_mode"><option value="all">All destinations</option><option value="only">Proxy only listed IPs</option><option value="exclude">Exclude listed IPs</option></select>
+<textarea id="ips" rows="2" spellcheck="false" aria-label="IP addresses and networks" placeholder="IPv4 addresses or CIDR ranges, one per line"></textarea>
+<p>Filters apply to Proxy traffic. Both must match. Other requests go direct. IP rules match literal addresses, so “only listed IPs” sends hostnames direct.</p>
+<button id="saveTraffic">Save traffic settings</button>
+</fieldset>
+<p id="trafficHelp">For all programs, set both filters to All. Application traffic sets the TCP and UDP options above. UDP requires a paired Host or a SOCKS5 server with UDP support.</p>
+<button class="secondary" id="showSocks" hidden>Show SOCKS5 login</button>
+<div id="socksLogin" hidden><p>127.0.0.1:1080 · User <code>apps</code> · Password for this session</p>
+<input id="socksPassword" type="text" readonly aria-label="SOCKS5 password"></div>
+</details>
+<dialog id="programPicker" aria-labelledby="programTitle">
+<h2 id="programTitle">Running programs</h2>
+<input type="text" id="programSearch" placeholder="Search names and paths" aria-label="Search running programs">
+<div id="programList"></div>
+<div class="actions"><button id="usePrograms">Use selection</button><button class="secondary" id="cancelPrograms">Cancel</button></div>
+</dialog>
+<div id="inputBox"><label for="pair">Host pairing code</label>
+<input id="pair" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the code from the Host"></div>
+<div id="addressView"><div class="row"><span>Host IP</span><strong id="viaAddr"></strong></div>
+<div class="row"><span>Direct IP</span><strong id="directAddr"></strong></div>
+<div class="address-controls"><button class="secondary" id="editAddresses" disabled>Edit addresses</button><small id="editHint">Stop the proxy to change addresses.</small></div></div>
 <div id="addressEditor" hidden>
 <label for="mainIp">Host IP</label>
 <input type="text" id="mainIp" spellcheck="false" autocomplete="off" maxlength="15" placeholder="The Host's public IPv4 address">
@@ -45,17 +96,35 @@
 <textarea id="directIps" rows="2" spellcheck="false" maxlength="1500" placeholder="Optional · one IPv4 address per line"></textarea>
 <div class="address-controls"><button id="saveAddresses">Save addresses</button><button class="secondary" id="cancelAddresses">Cancel</button></div>
 </div></div>
+<p id="startReason" role="status" hidden></p>
 <div class="actions"><button id="start" disabled>Start proxy</button><button class="stop" id="stop" disabled>Stop proxy</button><button class="secondary" id="check" hidden>Check exit IP</button><button class="secondary" id="terminal" hidden>Open routed terminal</button></div>
 <p id="message" class="message" role="status" aria-live="polite" hidden></p>
 <div id="speed" hidden><span class="rate" title="Download: data this computer receives through the tunnel">&darr; <b id="down">&ndash;</b></span><span class="rate" title="Upload: data this computer sends through the tunnel">&uarr; <b id="up">&ndash;</b></span><small id="stats"></small></div>
 </section>
+<details id="downloads" hidden>
+<summary>Accelerated HTTPS downloads</summary>
+<p>Large files can use multiple connections when the server supports ranges. URLs are stored in the local job history. Use public links without passwords or access tokens.</p>
+<label for="fileUrl">HTTPS file address</label>
+<input type="text" id="fileUrl" spellcheck="false" maxlength="3000" autocomplete="off" placeholder="https://example.com/file.zip">
+<div class="policyGrid">
+<label>Priority<select id="filePriority"><option value="normal">Normal</option><option value="high">High</option><option value="low">Low</option></select></label>
+<label>Limit in KiB/s<input type="text" id="fileLimit" inputmode="numeric" placeholder="Unlimited" maxlength="6"></label>
+</div>
+<label for="fileHash">Expected SHA-256 (optional)</label>
+<input type="text" id="fileHash" maxlength="64" spellcheck="false" autocomplete="off" placeholder="64 hexadecimal characters">
+<div class="actions"><button id="addJob">Download</button><button class="secondary" id="openFiles">Open folder</button></div>
+<p id="jobsNotice" role="status"></p>
+<div id="jobs"></div>
+</details>
 <details><summary>Setup and connection help</summary>
 <ol><li><b>On the Host</b>, choose <b>Host</b> and click <b>Start proxy</b>, then copy the pairing code. The Host needs no address settings.</li>
 <li><b>Allow the incoming connection.</b> Allow inbound TCP <code>8443</code> on the Host, ideally only from Local's public IP. If a router is in front of the Host, forward that port to it.</li>
 <li><b>On Local</b>, choose <b>Local</b>, enter the <b>Host IP</b> (and any <b>Direct IP</b>) under <b>Edit addresses</b>, paste the pairing code and click <b>Start proxy</b>.</li>
-<li><b>Proxy server</b> instead of a Host: choose <b>Proxy server</b>, enter the proxy's type, address, port, user name and password under <b>Edit proxy</b>, then <b>Start proxy</b>.</li>
-<li><b>Route</b>: <b>Edge &amp; Chrome</b> switches the Windows proxy setting. <b>All programs</b> sends every program, including UDP, through the Host and asks for administrator approval at each start.</li></ol>
-<p><b>Check exit IP</b> tests the tunnel. For command-line tools in Edge &amp; Chrome mode, use <b>Open routed terminal</b>. See README.txt for MuMuPlayer.</p>
+<li>Under <b>Proxy server</b>, choose <b>Edit proxy</b> to set the protocol, server address, port and login. Choose <b>HTTP or SOCKS5</b> if your server supports both protocols on the same port. Then click <b>Save proxy</b>.</li>
+<li>For all programs, choose <b>Packet routing</b> or <b>Virtual Ethernet</b>, then <b>Start proxy</b>. Stop the proxy to switch methods. Virtual Ethernet adds a persistent TAP adapter for traffic Windows sends there. WinDivert handles the other eligible connections. Neither method edits Windows routes or adapter settings.</li>
+<li>For paired Local, <b>HTTP</b> sets the Windows proxy. For <b>SOCKS5</b>, set up each app using <b>Show SOCKS5 login</b>.</li></ol>
+<p><b>Check exit IP</b> tests the tunnel. For command-line tools, use <b>Open routed terminal</b>. See README.txt for MuMuPlayer.</p>
 </details>
 <footer><span>Closing this tab keeps the proxy running.</span><button id="quit" class="link">Exit program</button></footer>
 </main></body></html>
+

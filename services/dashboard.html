@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Download Intelligence</title><link rel="stylesheet" href="/style.css"><script src="/dashboard.js" defer></script></head>
+<body><main><header><span>PAIRED APP PROXY</span><span id="live">Offline</span></header>
+<h1>Download Intelligence</h1>
+<form id="login"><label for="token">Account token</label><input id="token" type="password" autocomplete="off" required><button>Connect</button></form>
+<p id="error" role="status"></p>
+<section id="view" hidden>
+<div class="cards"><div>Active jobs<b id="running">0</b></div><div>Download speed<b id="speed">0</b></div><div>Data reused<b id="reused">0</b></div><div>Retry count<b id="retries">0</b></div></div>
+<h2>New download</h2><form id="submit"><input type="url" id="url" placeholder="HTTPS address on an approved domain" required aria-label="HTTPS address">
+<select id="priority" aria-label="Priority"><option>normal</option><option>high</option><option>low</option></select>
+<input type="number" id="rate" aria-label="Bytes per second" placeholder="Bytes per second" min="65536" max="1000000000"><button>Queue file</button></form>
+<h2>Download queue</h2><div id="jobs"></div>
+<h2>Proxy health</h2><div id="nodes"></div>
+<h2>Recent events</h2><div id="events"></div>
+<button id="disconnect">Disconnect</button></section></main></body></html>

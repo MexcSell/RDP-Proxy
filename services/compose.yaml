@@ -1,0 +1,57 @@
+name: paired-downloads
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: paired
+      POSTGRES_USER: paired
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate settings first}
+    ports: ["127.0.0.1:55432:5432"]
+    volumes: ["database:/var/lib/postgresql/data"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paired -d paired"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD:?Generate settings first}"]
+    ports: ["127.0.0.1:56379:6379"]
+    volumes: ["queue:/data"]
+    restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+  prometheus:
+    image: prom/prometheus:v3.6.0
+    volumes:
+      - "./prometheus.yml:/etc/prometheus/prometheus.yml:ro"
+      - "metrics:/prometheus"
+    restart: unless-stopped
+  grafana:
+    image: grafana/grafana:12.2.0
+    ports: ["127.0.0.1:13000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Generate settings first}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - "./grafana:/etc/grafana/provisioning:ro"
+      - "./dashboards:/var/lib/paired:ro"
+      - "grafana:/var/lib/grafana"
+    restart: unless-stopped
+  pushgateway:
+    image: prom/pushgateway:v1.11.1
+    ports: ["127.0.0.1:19091:9091"]
+    restart: unless-stopped
+volumes:
+  database:
+  queue:
+  metrics:
+  grafana:

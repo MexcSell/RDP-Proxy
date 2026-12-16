@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: Paired
+    type: file
+    options:
+      path: /var/lib/paired

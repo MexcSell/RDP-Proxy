@@ -1,0 +1,6 @@
+*{box-sizing:border-box}body{margin:0;background:#f1f5f4;color:#172f32;font:15px/1.5 "Segoe UI",sans-serif}main{max-width:1080px;padding:30px 24px 65px;margin:auto}
+header,form,.row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}header{justify-content:space-between;font-size:12px;font-weight:700;letter-spacing:.12em;color:#126657}
+h1{font-size:clamp(28px,4vw,44px);letter-spacing:-.045em;margin:28px 0 24px}h2{font-size:18px;margin:28px 0 10px}
+input,select,button{font:inherit;padding:10px;border:1px solid #becdcc;border-radius:7px;max-width:100%}input[type=password],input[type=url]{flex:1;min-width:200px}button{cursor:pointer;background:#116755;color:white;font-weight:600;border:none;padding:11px 17px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:14px}.cards div,.row{background:white;padding:16px;border-radius:9px;border:1px solid #d9e4e2;color:#435e60}.cards b{display:block;font-size:26px;color:#113e38;font-weight:600}.row{margin-bottom:6px;overflow-wrap:anywhere}.row span{flex:1;min-width:170px}.row button{padding:5px 11px;font-size:14px}progress{accent-color:#128671;max-width:100%}#error{color:#a13622}#events{max-height:270px;overflow:auto;margin-bottom:20px}
+form[hidden]{display:none}

@@ -1,0 +1,30 @@
+TAP-Windows6 9.27.0 for Windows x64
+
+Copyright (C) 2002-2014 OpenVPN Technologies, Inc.
+
+The three unmodified driver files below come from the OpenVPN Community
+2.7.10 I001 amd64 installer. Microsoft Windows Hardware Compatibility
+Publisher signed the driver and its catalog. The catalog covers the INF.
+
+https://build.openvpn.net/downloads/releases/OpenVPN-2.7.10-I001-amd64.msi
+
+The accompanying tap-windows6-9.27.0.zip contains the corresponding source
+code, build scripts and build instructions in README.rst. The archive is an
+unmodified copy of OpenVPN's tag 9.27.0 at commit
+0cad8664c2a51832df61f2e1853b6da317d1c129.
+
+https://github.com/OpenVPN/tap-windows6/releases/tag/9.27.0
+https://codeload.github.com/OpenVPN/tap-windows6/zip/refs/tags/9.27.0
+
+The driver is distributed under GNU GPL version 2. The included license.txt
+contains the upstream COPYING, COPYRIGHT.GPL and COPYRIGHT.MIT files, including
+the Windows Driver Kit exception and the dual license for tap-windows.h.
+Keep this notice, the license and the source archive with the driver.
+
+SHA-256
+
+77b20c83628280422ca04d8979ff61e5871592283231b258eec63afd1e8f3bc3  OpenVPN-2.7.10-I001-amd64.msi
+1327ab3a8c50691f04bea8e2ca356c5b604092a719e219464f8cc4b42e192de9  OemVista.inf
+ee062e5ef2743ceab10c64830e4cefe52e35cc1ece85947ac4e61ddd1c0b05f7  tap0901.cat
+581dcaace05d5c1ac9512457ff50565aca5d904d2c209bd3fc369ca4d4a0d2b1  tap0901.sys
+9348c6142e9a676e8dc0408062957fe4d80baf224d080b8e2b9e519b7ad7f3e8  tap-windows6-9.27.0.zip

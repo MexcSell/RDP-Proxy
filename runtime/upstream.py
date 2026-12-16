@@ -8,9 +8,17 @@ import base64
 import ipaddress
 import socket
 import struct
+import time
+from dataclasses import dataclass
+
+from windows_egress import open_upstream, AstrillUnavailable
 
 KINDS = ("socks5", "http")
 TIMEOUT = 12
+# A fresh handshake may recover a stuck proxy connection. Keep the total below
+# the local SOCKS listener (24s) and the packet helper (25s).
+SETUP_BUDGET = 20
+RETRY_AFTER = 8
 HEAD_LIMIT = 16384
 
 
@@ -50,6 +58,21 @@ async def send(writer, data):
     await writer.drain()
 
 
+@dataclass
+class Endpoint:
+    latency: float = 0
+    mbps: float = 0
+    failures: int = 0
+    until: float = 0
+    busy: int = 0
+    sampled: float = 0
+
+    def cost(self):
+        # Give unmeasured addresses one opportunity before preferring the
+        # quickest healthy path. Bound the influence of large bulk transfers.
+        return (self.latency + 0.03 * self.busy + 0.10 * self.failures) / (1 + min(1, self.mbps / 100))
+
+
 class Upstream:
     """One configured proxy server. ips are its IPv4 addresses, resolved once at Start:
     All programs mode keeps exactly these addresses off the virtual adapter."""
@@ -60,6 +83,82 @@ class Upstream:
         self.kind, self.host, self.port = kind, host, port
         self.user, self.password = user, password
         self.ips = list(ips)
+        self.require_astrill = False
+        self.stats = {}
+        self.dials = 0
+        self.prepare_tcp = False
+        self.socks_fallback = False
+        self._ready = {}
+        self._preparing = set()
+        self._active_setups = 0
+
+    def _expire(self, writer):
+        if self._ready.pop(writer, None):
+            writer.close()
+
+    def _store(self, reader, writer, destination=None):
+        # A CONNECT stream is usable only for its exact destination. Other entries
+        # have finished SOCKS authentication but have not issued CONNECT yet.
+        expiry = asyncio.get_running_loop().call_later(10, self._expire, writer)
+        self._ready[writer] = reader, destination, expiry
+
+    def _take(self, host, port):
+        for writer, (reader, destination, expiry) in tuple(self._ready.items()):
+            if destination and destination != (host, port):
+                continue
+            expiry.cancel()
+            del self._ready[writer]
+            if writer.is_closing() or reader.at_eof() or reader.exception():
+                writer.close()
+                continue
+            return reader, writer, destination is not None
+        return None
+
+    async def _prepare(self):
+        writer = None
+        try:
+            async with asyncio.timeout(RETRY_AFTER):
+                reader, writer = await self.dial()
+                await self.socks_login(reader, writer)
+            self._store(reader, writer)
+            writer = None
+        except (OSError, EOFError, ProxyRefused):
+            pass  # Speculation must never fail an application connection.
+        finally:
+            if writer:
+                writer.close()
+
+    def _refill(self):
+        if not self.prepare_tcp or self.kind != "socks5":
+            return
+        # Only refill after demand, never on an idle timer.
+        if self._active_setups <= 1 and len(self._preparing) + len(self._ready) < 3:
+            task = asyncio.create_task(self._prepare())
+            self._preparing.add(task)
+            task.add_done_callback(self._preparing.discard)
+
+    async def close(self):
+        self.prepare_tcp = False
+        tasks = list(self._preparing)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for writer, (_, _, expiry) in self._ready.items():
+            expiry.cancel()
+            writer.close()
+        self._ready.clear()
+
+    def health(self):
+        now = time.monotonic()
+        return [{"ip": ip, "latency_ms": round(e.latency * 1000, 2), "mbps": round(e.mbps, 2),
+                 "failures": e.failures, "cooldown": e.until > now}
+                for ip in self.ips for e in [self.stats.get(ip, Endpoint())]]
+
+    def record_transfer(self, ip, size, seconds):
+        endpoint = self.stats.get(ip)
+        if endpoint and size >= 256 * 1024 and seconds > 0:
+            rate = 8 * size / seconds / 1_000_000
+            endpoint.mbps = rate if not endpoint.mbps else 0.75 * endpoint.mbps + 0.25 * rate
 
     @property
     def label(self):
@@ -79,34 +178,108 @@ class Upstream:
         if not self.ips:
             await self.resolve()
         last = None
-        for ip in self.ips:
+        now = time.monotonic()
+        candidates = [(ip, self.stats.setdefault(ip, Endpoint())) for ip in self.ips]
+        ready = [(ip, e) for ip, e in candidates if e.until <= now]
+        if not ready and candidates:
+            # Permit one probe if every address is cooling down.
+            ready = [min(candidates, key=lambda item: item[1].until)]
+            if ready[0][1].busy:
+                raise ProxyRefused(1, "The proxy is recovering. Try again shortly.")
+        ready.sort(key=lambda item: item[1].cost())
+        self.dials += 1
+        if len(ready) > 1 and self.dials % 16 == 0:
+            # Periodically reassess a healthy alternative with a normal new connection.
+            idle = [item for item in ready[1:] if not item[1].busy and not item[1].failures]
+            if idle:
+                sample = min(idle, key=lambda item: item[1].sampled)
+                ready.remove(sample)
+                ready.insert(0, sample)
+        for ip, endpoint in ready:
+            started = time.monotonic()
+            remaining = 10 - (started - now)
+            if remaining <= 0:
+                break
+            endpoint.busy += 1
+            endpoint.sampled = started
             try:
-                return await asyncio.wait_for(asyncio.open_connection(ip, self.port, family=socket.AF_INET), 6)
-            except (OSError, TimeoutError) as exc:
+                connection = await asyncio.wait_for(
+                    open_upstream(ip, self.port, require_astrill=self.require_astrill),
+                    min(remaining, 3 if len(ready) > 1 else 6))
+                latency = time.monotonic() - started
+                endpoint.latency = latency if not endpoint.latency else 0.75 * endpoint.latency + 0.25 * latency
+                endpoint.failures = endpoint.until = 0
+                return connection
+            except AstrillUnavailable as exc:
                 last = exc
+            except (OSError, TimeoutError) as exc:
+                endpoint.failures += 1
+                endpoint.until = time.monotonic() + min(60, 2 ** min(6, endpoint.failures))
+                last = exc
+            finally:
+                endpoint.busy -= 1
+        if isinstance(last, AstrillUnavailable):
+            raise ProxyRefused(1, str(last)) from last
         raise ProxyRefused(1, f"The {self.label} could not be reached. Check the address, the port "
                               f"and Local's network.") from last
 
     async def connect(self, host, port):
-        """A stream to host:port through the proxy, ready for the application's data."""
-        host = host.rstrip(".")
-        reader, writer = await self.dial()
+        self._active_setups += 1
         try:
-            async with asyncio.timeout(TIMEOUT):
-                if self.kind == "socks5":
-                    await self.socks_login(reader, writer)
-                    await send(writer, b"\x05\x01\x00" + address(host, port))
-                    await read_reply(reader, self.label)
-                else:
-                    await self.http_connect(reader, writer, host, port)
-        except BaseException as exc:
-            writer.close()
-            if isinstance(exc, TimeoutError):
-                raise ProxyRefused(1, f"The {self.label} did not answer in time.") from exc
-            if isinstance(exc, (asyncio.IncompleteReadError, ConnectionError)):
-                raise ProxyRefused(1, f"The {self.label} closed the connection.") from exc
-            raise
-        return reader, writer
+            return await self._connect(host, port)
+        finally:
+            self._active_setups -= 1
+
+    async def _connect(self, host, port):
+        """Retry transient setup failures only. Never replay client data or dial direct."""
+        host = host.rstrip(".")
+        if self.kind == "socks5" or self.socks_fallback:
+            request = b"\x05\x01\x00" + address(host, port)
+        deadline = time.monotonic() + SETUP_BUDGET
+        for attempt in range(2):
+            writer = None
+            use_socks = self.kind == "socks5" or (attempt == 1 and self.socks_fallback)
+            phase = "connecting to the server"
+            try:
+                remaining = deadline - time.monotonic()
+                # A stalled HTTP handshake gets one fresh connection on the same endpoint.
+                first_wait = 4 if self.socks_fallback else RETRY_AFTER
+                async with asyncio.timeout(remaining if attempt else min(first_wait, remaining)):
+                    prepared = self._take(host, port) if not attempt else None
+                    if prepared:
+                        reader, writer, connected = prepared
+                        if connected:
+                            self._refill()
+                            return reader, writer
+                    else:
+                        reader, writer = await self.dial()
+                    if use_socks:
+                        if not prepared:
+                            phase = "negotiating the SOCKS5 login"
+                            await self.socks_login(reader, writer)
+                        phase = "waiting for SOCKS5 CONNECT"
+                        await send(writer, request)
+                        await read_reply(reader, self.label)
+                    else:
+                        phase = "waiting for HTTP CONNECT"
+                        await self.http_connect(reader, writer, host, port)
+                self._refill()
+                return reader, writer
+            except BaseException as exc:
+                if writer is not None:
+                    writer.close()
+                transient = isinstance(exc, (TimeoutError, asyncio.IncompleteReadError, ConnectionError))
+                if isinstance(exc, ProxyRefused):
+                    # Explicit refusals, policy failures and login errors are final.
+                    transient = isinstance(exc.__cause__, (TimeoutError, ConnectionError))
+                if not transient:
+                    raise
+                if not attempt and time.monotonic() < deadline:
+                    continue
+                if isinstance(exc, ProxyRefused):
+                    raise
+                reason = "timed out" if isinstance(exc, TimeoutError) else "failed"
+                raise ProxyRefused(1, f"The {self.label} {reason} while {phase} after two attempts.") from exc
 
     async def socks_login(self, reader, writer):
         methods = b"\x00\x02" if self.user else b"\x00"
@@ -146,6 +319,8 @@ class Upstream:
         if code == b"407":
             raise ProxyRefused(2, f"The {self.label} rejected the username or password."
                                   if self.user else f"The {self.label} needs a username and password.")
+        if self.socks_fallback and code in (b"502", b"503", b"504"):
+            raise ConnectionError("HTTP proxy gateway unavailable")
         if code == b"403":
             raise ProxyRefused(2, f"The {self.label} refused the destination {authority}.", fault=False)
         raise ProxyRefused(5, f"The {self.label} could not connect to {authority} "
@@ -153,8 +328,11 @@ class Upstream:
 
     async def check(self):
         """At Start: the proxy answers and accepts the login (one test connection)."""
-        _, writer = await self.connect("1.1.1.1", 443)
-        writer.close()
+        reader, writer = await self.connect("1.1.1.1", 443)
+        if self.prepare_tcp:
+            self._store(reader, writer, ("1.1.1.1", 443))
+        else:
+            writer.close()
 
     async def udp_associate(self):
         """SOCKS5 UDP ASSOCIATE. Returns (control reader, control writer, relay address).
@@ -228,3 +406,5 @@ class UpstreamUdp(asyncio.DatagramProtocol):
         # Only the relay may answer; fragments (FRAG != 0) are dropped, as SOCKS5 allows.
         if addr[:2] == self.relay[:2] and len(data) > 3 and data[:3] == b"\0\0\0":
             self.deliver(data[3:])
+
+

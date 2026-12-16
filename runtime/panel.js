@@ -8,10 +8,12 @@ if (location.hash) {
   sessionStorage.setItem("panelKey", key);
   history.replaceState(null, "", location.pathname);
 }
-let sample = null, rates = null, polled = 0, progressShown = false;
+let sample = null, rates = null, polled = 0;
 let current = null, busy = false, closed = false, lastError = "", checking = null, editing = false, starting = false, stopping = false, prompted = false, pickRole = false;
 let proxyEditing = false, proxyPrompted = false;
-const KIND = {socks5: "SOCKS5", http: "HTTP"};
+let trafficDirty = false, backendDirty = false;
+const trafficKeys = ["tcp", "udp", "egress", "program_mode", "programs", "ip_mode", "ips"];
+const KIND = {socks5: "SOCKS5", http: "HTTP", http_auto: "HTTP or SOCKS5"};
 function message(value, error = false) {
   $("message").textContent = value;
   $("message").hidden = !value;
@@ -54,7 +56,38 @@ function render() {
   const directIps = canEdit ? current.direct_ips : [];
   // Only Local needs addresses: the Host listens on every interface.
   const needsAddress = canEdit && !mainIp && isLocal;
-  const allMode = (running ? current.mode : mode()) === "all";
+  const automatic = server?.kind === "http_auto";
+  const forced = isProxy && current.packet_system && (automatic || server?.kind === "socks5");
+  $("systemTitle").textContent = "All programs";
+  const system = isProxy && current.packet_system && server && !proxyEditing && (forced || mode() === "manual");
+  $("browserLabel").textContent = isProxy ? "Browsers" : "HTTP";
+  $("manualLabel").textContent = isProxy && current.packet_system ? "All programs" : "SOCKS5";
+  $("manualHint").textContent = isProxy && current.packet_system
+    ? "New public IPv4 connections" : "Use Show SOCKS5 login to configure each app";
+  const stale = isProxy && !current.packet_system && (mode() === "manual" || server?.kind === "socks5");
+  const legacy = stale || (!current.packet_system && current.mode === "all");
+  $("modes").hidden = !!forced || (isProxy && (proxyEditing || !server));
+  $("systemRoute").hidden = !system;
+  $("backendBox").hidden = !system || !current.backend_options;
+  $("backend").disabled = busy || running || connecting || $("backendBox").hidden;
+  $("backendHelp").textContent = $("backend").value === "ethernet"
+    ? "Uses the dedicated TAP adapter for traffic Windows sends to it. WinDivert handles other eligible connections. First use installs the adapter if needed. Stop and Exit keep it installed."
+    : "WinDivert handles eligible connections without a virtual adapter.";
+  $("transportBox").hidden = !system;
+  const httpOnly = automatic || server?.kind === "http";
+  const tcp = $("tcp").value, udp = $("udp").value;
+  const protocol = tcp === "proxy" && udp === "proxy" ? "both"
+    : tcp === "proxy" && udp === "block" ? "tcp"
+    : tcp === "block" && udp === "proxy" ? "udp" : "custom";
+  $("transport").value = httpOnly ? "tcp" : protocol;
+  $("transport").disabled = busy || running || connecting || httpOnly;
+  $("transportHelp").textContent = automatic
+    ? "TCP only. Tries HTTP CONNECT first, then SOCKS5 if setup stalls."
+    : httpOnly
+    ? "Your saved HTTP server supports TCP only. Edit proxy and select a SOCKS5 server to enable UDP."
+    : protocol === "udp" ? "Blocks application TCP, including HTTPS and Check exit IP. DNS and SOCKS5 control still use TCP."
+    : protocol === "tcp" ? "Blocks application UDP. DNS still works through the proxy."
+    : "UDP requires support from the SOCKS5 server.";
   $("status").textContent = connecting ? "Connecting..." : running ? "Running" : "Stopped";
   $("status").classList.toggle("on", running && !connecting);
   $("status").classList.toggle("pending", connecting);
@@ -62,23 +95,48 @@ function render() {
   $("modes").disabled = busy || running || connecting;
   $("mainFields").hidden = !isMain;
   $("endFields").hidden = isMain;
+  $("trafficBox").hidden = !current.traffic;
+  $("downloads").hidden = !running || isMain || !current.traffic;
+  $("addJob").disabled = busy || !running;
+  if ($("downloads").hidden) $("downloads").open = false;
+  $("trafficFields").disabled = busy || running || connecting;
+  $("showSocks").hidden = !running || isMain;
+  if (!running || isMain) hideLogin();
   $("pairBox").hidden = !running || !isMain;
   $("inputBox").hidden = running || !isLocal;
-  $("strictBox").hidden = !allMode || !hasProxy;
-  $("strict").disabled = busy || running || connecting;
+  $("legacyRoute").hidden = !legacy;
   $("proxyView").hidden = !isProxy || proxyEditing;
   $("proxyEditor").hidden = !isProxy || !proxyEditing;
   $("proxyAddr").textContent = !hasProxy ? "Restart Open-Proxy.cmd to use a proxy server" : server
     ? KIND[server.kind] + " \u00b7 " + server.host + ":" + server.port + (server.user ? " \u00b7 " + server.user : "") : "Not set";
   $("proxyDirect").textContent = server && server.direct_ips.length ? server.direct_ips.join(", ") : "None";
+  const health = current.upstream_health || [];
+  $("upstreamHealth").hidden = !health.length;
+  $("upstreamHealth").textContent = health.map(item =>
+    item.ip + " · " + (item.cooldown ? "retry pending" : item.latency_ms + " ms") +
+    (item.mbps ? " · " + item.mbps + " Mbps" : "")).join(" / ");
   $("editProxy").disabled = busy || running || connecting || proxyEditing || !hasProxy;
   $("proxyHint").hidden = !running && !needsProxy;
-  $("proxyHint").textContent = needsProxy ? "Enter the proxy server before starting." : "Stop the proxy to change it.";
+  $("proxyHint").textContent = needsProxy ? "Enter the proxy server before starting." : "Stop the proxy to change the server or routing method.";
   $("saveProxy").disabled = busy || running;
   $("cancelProxy").disabled = busy;
   $("pair").placeholder = current.paired ? "Saved pairing code · leave blank to reuse" : "Paste the code from the Host";
   // The address editor belongs to Local; an open editor must not block the Host.
-  $("start").disabled = busy || running || connecting || (editing && isLocal) || (proxyEditing && isProxy) || needsAddress || needsProxy || (isProxy && !hasProxy);
+  const reason = stale || (isProxy && !hasProxy) || (legacy && !isMain && mode() === "manual")
+    ? "An older copy is running. Choose Exit program in the tray, then run the updated Open-Proxy.cmd as administrator."
+    : isProxy && proxyEditing ? "Save the proxy settings or cancel editing to start."
+    : needsProxy ? "Enter and save a proxy server first."
+    : isLocal && editing ? "Save the addresses or cancel editing to start."
+    : needsAddress ? "Enter a Host IP before starting."
+    : system && current.traffic && ($("program_mode").value !== "all" || $("ip_mode").value !== "all")
+      ? "Open TCP, UDP and traffic filters and select All for both filters."
+    : system && httpOnly && tcp === "block" ? "The HTTP server needs TCP. Set TCP to Proxy in the traffic settings."
+    : system && current.traffic && protocol === "custom" ? "Set TCP and UDP to Proxy or Block, with at least one set to Proxy."
+    : trafficDirty && !isMain && !system ? "Save the traffic settings before starting." : "";
+  $("startReason").hidden = !reason || running || connecting;
+  $("startReason").textContent = reason;
+  $("start").disabled = busy || running || connecting || Boolean(reason);
+  $("start").textContent = trafficDirty && system ? "Save and start proxy" : "Start proxy";
   $("editAddresses").disabled = busy || running || connecting || editing || !canEdit;
   $("editHint").hidden = canEdit && !running && !needsAddress;
   $("editHint").textContent = !canEdit ? "Exit program, then restart Open-Proxy.cmd to enable address editing."
@@ -93,7 +151,7 @@ function render() {
   $("directAddr").textContent = directIps.length ? directIps.join(", ") : "None";
   $("stop").textContent = connecting ? "Cancel start" : "Stop proxy";
   $("stop").disabled = stopping || (connecting ? !current.starting : busy || !running);
-  $("check").hidden = !running || isMain;
+  $("check").hidden = !running || isMain || (system && tcp === "block");
   $("check").disabled = busy || Boolean(checking);
   $("reveal").disabled = busy;
   $("speed").hidden = !running;
@@ -103,7 +161,7 @@ function render() {
     + current.completed + " connections";
   $("mainAddr").textContent = "All network interfaces, port " + (current.port || 8443);
   // In All programs mode every program is already routed, so no special terminal is needed.
-  $("terminal").hidden = !running || isMain || allMode;
+  $("terminal").hidden = !running || isMain || legacy || system;
   $("terminal").disabled = busy;
   if (!running || !isMain) {
     $("secret").value = ""; $("secretBox").hidden = true; $("reveal").textContent = "Show pairing code";
@@ -113,18 +171,22 @@ async function refresh(first = false) {
   const state = await api("status");
   polled = Date.now();
   current = state;
+  if (state.traffic && !trafficDirty) {
+    for (const name of trafficKeys) $(name).value = state.traffic[name];
+  }
+  // While stopped, keep an unsubmitted choice across status polls and server edits.
+  if (state.backend_options && !starting && !state.starting) {
+    if (state.running && state.role === "proxy" && state.mode === "all") backendDirty = false;
+    if (!backendDirty) $("backend").value = state.backend === "ethernet" ? "ethernet" : "packet";
+  }
   measure(state);
   if (state.running || first || pickRole) {
     pick("role", state.role || state.preferred);
     pickRole = false;
   }
-  if ((state.running || first) && state.mode) pick("mode", state.mode);
-  if ((state.running || first) && typeof state.strict === "boolean") $("strict").checked = state.strict;
+  if ((state.running || first) && state.mode) pick("mode", state.mode === "all" ? "manual" : state.mode);
   render();
   promptForAddress();
-  // A missing sing-box.exe is downloaded during Start: show how far it got.
-  if (starting && state.progress) { message(state.progress); progressShown = true; }
-  else if (starting && progressShown) { message("Connecting to the Host\u2026 Approve the administrator prompt to route all programs."); progressShown = false; }
   if (state.last && lastError !== state.last) {message(state.last, true); lastError = state.last;}
 }
 async function act(fn) {
@@ -138,9 +200,141 @@ function promptForAddress() {
   if (!prompted && current && !current.running && current.main_ip === "" && role() === "end") {prompted = true; openEditor();}
   if (!proxyPrompted && current && !current.running && current.proxy_server === null && role() === "proxy") {proxyPrompted = true; openProxyEditor();}
 }
+let readingJobs = false;
+let jobState = "";
+async function updateJobs() {
+  if (readingJobs || closed || !$("downloads").open || $("downloads").hidden) return;
+  readingJobs = true;
+  try {
+    const jobs = await api("downloads", {action:"list"});
+    const signature = JSON.stringify(jobs);
+    if (signature === jobState) return;
+    jobState = signature;
+    $("jobsNotice").textContent = jobs.length ? "Files use their job ID with the .download extension." : "No downloads yet.";
+    $("jobs").replaceChildren();
+    for (const job of jobs) {
+      const row = document.createElement("div");
+      row.className = "job";
+      const heading = document.createElement("strong");
+      heading.textContent = job.id.slice(0,8) + " · " + job.status.toLowerCase() + " · " + job.priority;
+      heading.title = job.id;
+      row.append(heading);
+      const info = job.progress;
+      if (info) {
+        const summary = document.createElement("p");
+        const mib = n => (n / 1048576).toFixed(1) + " MiB";
+        summary.textContent = mib(info.received) + " received · " + mib(info.reused) + " reused" +
+          (info.total ? " · " + mib(info.total) + " file" : "") + " · " + info.retries + " retries";
+        row.append(summary);
+      }
+      if (job.digest) {
+        const code = document.createElement("code");
+        code.textContent = job.digest;
+        row.append(code);
+      }
+      const actions = {QUEUED:["Pause","Cancel"],DOWNLOADING:["Pause","Cancel"],PAUSED:["Resume","Cancel"],FAILED:["Retry","Cancel"]};
+      for (const label of actions[job.status] || []) {
+        const button = document.createElement("button");
+        button.className = "secondary";
+        button.textContent = label;
+        button.onclick = () => act(async () => {
+          await api("downloads", {action:label.toLowerCase(), id:job.id});
+          await updateJobs();
+        });
+        row.append(button);
+      }
+      $("jobs").append(row);
+    }
+  } catch (error) {
+    jobState = "";
+    $("jobsNotice").textContent = error.message;
+    $("downloads").open = false;
+    message(error.message, true);
+  } finally {
+    readingJobs = false;
+  }
+}
+$("downloads").ontoggle = updateJobs;
+$("openFiles").onclick = () => act(() => api("downloads", {action:"folder"}));
+$("addJob").onclick = () => act(async () => {
+  const job = await api("downloads", {action:"start", url:$("fileUrl").value.trim(),
+    sha256:$("fileHash").value.trim(), priority:$("filePriority").value, limit:$("fileLimit").value});
+  $("fileUrl").value = $("fileHash").value = "";
+  message((job.duplicate ? "Already queued · " : "Download queued · ") + job.id.slice(0,8));
+  await updateJobs();
+});
+function hideLogin() {
+  $("socksPassword").value = "";
+  $("socksLogin").hidden = true;
+  $("showSocks").textContent = "Show SOCKS5 login";
+}
+$("showSocks").onclick = () => act(async () => {
+  if (!$("socksLogin").hidden) return hideLogin();
+  $("socksPassword").value = (await api("socks")).password;
+  $("socksLogin").hidden = false;
+  $("showSocks").textContent = "Hide SOCKS5 login";
+});
+$("trafficBox").ontoggle = () => { if (!$("trafficBox").open) hideLogin(); };
+$("backend").onchange = () => {backendDirty = true; message(""); render();};
+$("transport").onchange = () => {
+  const value = $("transport").value;
+  $("tcp").value = value === "udp" ? "block" : "proxy";
+  $("udp").value = value === "tcp" ? "block" : "proxy";
+  editedTraffic();
+};
+function editedTraffic() {
+  trafficDirty = trafficKeys.some(name => $(name).value !== current.traffic[name]);
+  message(trafficDirty ? "Traffic settings have unsaved changes." : "");
+  render();
+}
+for (const name of trafficKeys) $(name).oninput = editedTraffic;
+$("saveTraffic").onclick = () => act(async () => {
+  const data = Object.fromEntries(trafficKeys.map(name => [name, $(name).value]));
+  current = await api("traffic", data);
+  trafficDirty = false;
+  message("Traffic settings saved.");
+});
+$("pickPrograms").onclick = () => act(async () => {
+  const {programs} = await api("programs");
+  const selected = $("programs").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const paths = new Map(selected.map(s => [s.toLowerCase(), s]));
+  for (const path of programs) paths.set(path.toLowerCase(), path);
+  const checked = new Set(selected.map(s => s.toLowerCase()));
+  $("programList").replaceChildren();
+  for (const [key, path] of paths) {
+    const row = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = path;
+    box.checked = checked.has(key);
+    const detail = document.createElement("small");
+    detail.textContent = path;
+    row.append(box, path.split("\\").pop(), detail);
+    $("programList").append(row);
+  }
+  if (!paths.size) $("programList").textContent = "No accessible programs found.";
+  $("programSearch").value = "";
+  $("programPicker").showModal();
+  $("programSearch").focus();
+});
+$("programSearch").oninput = () => {
+  const query = $("programSearch").value.trim().toLowerCase();
+  for (const row of $("programList").children) row.hidden = !row.textContent.toLowerCase().includes(query);
+};
+$("cancelPrograms").onclick = () => $("programPicker").close();
+$("usePrograms").onclick = () => {
+  const paths = Array.from($("programList").querySelectorAll("input:checked"), box => box.value);
+  $("programs").value = paths.join("\n");
+  if (!paths.length) $("program_mode").value = "all";
+  else if ($("program_mode").value === "all") $("program_mode").value = "only";
+  $("programPicker").close();
+  editedTraffic();
+};
+$("proxyKind").onchange = () => { $("protocolHelp").hidden = $("proxyKind").value !== "http_auto"; };
 function openProxyEditor() {
   const server = current.proxy_server;
   $("proxyKind").value = server ? server.kind : "socks5";
+  $("proxyKind").onchange();
   $("proxyHost").value = server ? server.host : "";
   $("proxyPort").value = server ? String(server.port) : "";
   $("proxyUser").value = server ? server.user : "";
@@ -173,18 +367,27 @@ $("saveAddresses").onclick = () => act(async () => {
   message("Addresses saved. Start the proxy to use the new settings.");
 });
 $("start").onclick = () => act(async () => {
-  starting = true; progressShown = false; render();
+  starting = true; render();
   let result = {};
   try {
+  if (trafficDirty && role() === "proxy" && !$("transportBox").hidden) {
+    const data = Object.fromEntries(trafficKeys.map(name => [name, $(name).value]));
+    current = await api("traffic", data);
+    trafficDirty = false;
+  }
   const via = role() === "proxy" ? "the proxy server" : "the Host";
-  message(role() === "main" ? "Starting listener…" : mode() === "all"
-    ? "Connecting to " + via + "… Approve the administrator prompt to route all programs." : "Connecting to " + via + "…");
-  result = await api("start", {role:role(), code:$("pair").value.trim(), mode:mode(), strict:$("strict").checked ? "on" : "off"});
+  message(role() === "main" ? "Starting listener…" : "Connecting to " + via + "…");
+  const request = {role:role(), code:$("pair").value.trim(), mode:mode()};
+  if (!$("backendBox").hidden) {
+    request.mode = "manual";
+    request.backend = $("backend").value;
+  }
+  result = await api("start", request);
   } finally { starting = false; }
   $("pair").value = ""; lastError = "";
-  message((role() === "main" ? "Ready. Share the pairing code with Local." : mode() === "all"
-    ? "All programs now use " + (role() === "proxy" ? "the proxy server." : "the Host's connection.")
-    : "Windows routing is on. Open a new page in Edge or Chrome.") + (result.note ? " " + result.note : ""));
+  message((role() === "main" ? "Ready. Share the pairing code with Local." : result.mode === "all" ? "Routing new eligible public IPv4 connections through the proxy." : mode() === "manual"
+    ? "SOCKS5 proxy is running."
+    : "Windows routing is on. Open a new page in a browser that uses the Windows proxy.") + (result.note ? " " + result.note : ""));
 });
 $("stop").onclick = async () => {
   if (stopping || closed) return;
@@ -213,7 +416,13 @@ $("check").onclick = async () => {
   message("Checking the public IPv4 address through your proxy…");
   try {
     const check = await api("check", {}, checking.signal);
-    if (current.role === "proxy") { message("Exit IP: " + check.ip + " · through the proxy server."); return; }
+    if (current.role === "proxy") {
+      const mismatch = check.matches_server === false;
+      message("Exit IP: " + check.ip + (mismatch
+        ? " · Different from the configured server. Check the provider’s exit address."
+        : " · Verified through the proxy server."), mismatch);
+      return;
+    }
     const expected = current.main_ip || current.main.split(":")[0], match = check.ip === expected;
     message("Exit IP: " + check.ip + (match ? " · Matches the Host IP." : " · Different from " + expected + ". Check the Host site's upstream NAT."), !match);
   } catch(e) {
@@ -225,7 +434,7 @@ $("quit").onclick = () => act(async () => {
   if (checking) checking.abort();
   await api("quit"); closed = true; $("status").classList.remove("on"); $("status").textContent = "Closed";
   $("secret").value = ""; $("secretBox").hidden = true; $("pair").value = ""; $("speed").hidden = true;
-  document.querySelectorAll("button, input, textarea").forEach(i => i.disabled = true);
+  document.querySelectorAll("button, input, textarea, select").forEach(i => i.disabled = true);
   message("Program closed. You can close this window.");
 });
 refresh(true).catch(e => message(e.message,true));
@@ -233,5 +442,8 @@ refresh(true).catch(e => message(e.message,true));
 setInterval(() => {
   if (closed || (busy && !starting)) return;
   if (!current?.running && !starting && Date.now() - polled < 2900) return;
+  if (!busy) updateJobs();
   refresh().catch(() => {message("Control panel disconnected. Reopen Paired App Proxy.",true);});
 }, 1000);
+
+

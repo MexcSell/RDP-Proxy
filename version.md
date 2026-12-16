@@ -7,6 +7,15 @@ the version number.
 
 ## Unreleased
 
+### Windows proxy routing
+
+* The proxy editor offers HTTP, SOCKS5 and HTTP or SOCKS5. The combined
+  option tries HTTP CONNECT first and uses SOCKS5 for a single retry on
+  transient connection setup failures.
+* All programs supports Packet routing and Virtual Ethernet. The latter
+  keeps a dedicated TAP device and uses WinDivert for traffic Windows
+  sends to other interfaces. Neither choice edits the Windows route table.
+
 Changes since 0.1.0, not yet given a version number. **Update both PCs**:
 All programs mode needs a Host of this version, and the roles were renamed.
 

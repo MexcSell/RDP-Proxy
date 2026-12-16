@@ -70,6 +70,28 @@ class SocksPasswordTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SameUserTest(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_batch_has_no_stale_permissions(self):
+        import peer
+        with unittest.mock.patch("peer.read_tcp_table", return_value=b"batch") as read, \
+             unittest.mock.patch("peer.same_user", side_effect=lambda writer, table: writer == 1 and table == b"batch"):
+            batch = peer.OwnerChecks()
+            self.assertEqual(await asyncio.gather(batch.check(1),batch.check(2)), [True,False])
+            read.assert_called_once()
+            read.side_effect = OSError("unavailable")
+            self.assertFalse(await batch.check(1))
+            self.assertEqual(read.call_count,2)
+
+    def test_pid_search_requires_aligned_complete_tcp_row(self):
+        import peer, struct
+        target = ("127.0.0.1", 8080)
+        client = ("127.0.0.1", 8081)
+        row = b"\x05\0\0\0\x7f\0\0\1\x1f\x91xy\x7f\0\0\1\x1f\x90ab" + struct.pack("<I",42)
+        table = struct.pack("<I",2) + bytes(24) + row
+        self.assertEqual(peer.table_owner(table, client, target),42)
+        self.assertIsNone(peer.table_owner(table, target, client))
+        self.assertIsNone(peer.table_owner(table[:-1], client, target))
+        self.assertIsNone(peer.table_owner(table[:4]+b"x"+table[4:], client, target))
+
     async def asyncSetUp(self):
         self.routes = WebRoutes(socks_port=1, port=0, socks_auth=(b"u", b"p"))
         await self.routes.listen()
@@ -187,6 +209,63 @@ class TunnelSpeedPathTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(local["clock"], float)
         server.close()
 
+    async def test_http_uses_backend_without_local_socks(self):
+        async def respond(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            body = await reader.readexactly(5)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"+body)
+            await writer.drain()
+            writer.close()
+        web = WebRoutes(port=0)
+        web.backend = self.local
+        await web.listen()
+        await web.switch(True)
+        try:
+            async with await asyncio.start_server(respond, "127.0.0.1", 0) as origin:
+                target = "127.0.0.1:" + str(origin.sockets[0].getsockname()[1])
+                with unittest.mock.patch("proxy.public_target", side_effect=lambda ip, src: ip == "127.0.0.1"), \
+                     unittest.mock.patch("routing.socks_stream", side_effect=AssertionError("redundant SOCKS hop")):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", web.port)
+                    try:
+                        writer.write(f"POST http://{target}/ HTTP/1.1\r\nHost: {target}\r\nContent-Length: 5\r\n\r\nhello".encode())
+                        async with asyncio.timeout(4):
+                            self.assertIn(b"200", await reader.readuntil(b"\r\n\r\n"))
+                            self.assertEqual(await reader.readexactly(5), b"hello")
+                        self.assertGreater(self.local.meter.down,5)
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+        finally:
+            await web.close()
+
+    async def test_connect_uses_backend_and_preserves_early_bytes(self):
+        from routing import WebRoutes
+        async def echo(reader, writer):
+            writer.write(await reader.readexactly(5))
+            await writer.drain()
+            writer.close()
+        web = WebRoutes(port=0)
+        web.backend = self.local
+        await web.listen()
+        await web.switch(True)
+        try:
+            async with await asyncio.start_server(echo, "127.0.0.1", 0) as origin:
+                target = "127.0.0.1:" + str(origin.sockets[0].getsockname()[1])
+                with unittest.mock.patch("proxy.public_target", side_effect=lambda ip, src: ip == "127.0.0.1"), \
+                     unittest.mock.patch("routing.socks_stream", side_effect=AssertionError("redundant SOCKS hop")):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", web.port)
+                    try:
+                        writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\nhello".encode())
+                        async with asyncio.timeout(4):
+                            self.assertIn(b"200", await reader.readuntil(b"\r\n\r\n"))
+                            self.assertEqual(await reader.readexactly(5), b"hello")
+                        self.assertEqual(self.local.meter.down,5)
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+        finally:
+            await web.close()
+
     async def test_rejected_token_is_reported(self):
         self.local.token = bytes(32)               # right certificate, wrong access token
         r, w = await self.open("192.0.2.1", 443)
@@ -260,7 +339,9 @@ class TunnelSpeedPathTest(unittest.IsolatedAsyncioTestCase):
         self.local.remote = lambda op, request=b"", wait=True: old_remote(op, request, wait) if op != b"P" else self.fake_probe()
         await self.local.start("end", self.host.code)
         self.socks_port = self.local.listener.sockets[0].getsockname()[1]
-        _, reply = await self.associate()
+        (_, control), reply = await self.associate()
+        control.close()
+        await control.wait_closed()
         self.assertEqual(reply[1], 1)
         self.assertIn("Update the Host", self.local.status()["last"])
 

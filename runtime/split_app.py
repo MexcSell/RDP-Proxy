@@ -7,13 +7,16 @@ import subprocess
 from identity import load, save
 from proxy import Proxy, is_local_address
 from routing import HOST, PORT, WebRoutes
-from tun import TunMode, build_config
 from upstream import KINDS, ProxyRefused, Upstream, describe, valid_host
 from windows_routes import SavedRoutes
+from windows_egress import route_note
+from traffic import TrafficPolicy
 
-# How Local routes traffic: "browser" switches the Windows proxy setting that
-# Edge and Chrome use; "all" sends every program through a virtual adapter.
-MODES = ("browser", "all")
+# Both routes use the same HTTP listener. Only browser mode installs a PAC.
+MODES = ("browser", "manual")
+BACKENDS = ("packet", "ethernet")
+LEGACY_ROUTE = ("All programs is disabled to protect VPN adapters. SOCKS5 routes only apps "
+                "configured to use the HTTP proxy at 127.0.0.1:18768.")
 # This computer: the Host, Local (through the Host), or Local through a proxy server.
 ROLES = ("main", "end", "proxy")
 
@@ -21,16 +24,27 @@ ROLES = ("main", "end", "proxy")
 class SplitProxy(Proxy):
     def __init__(self, folder, native=None, tun=None, **kwargs):
         super().__init__(folder, **kwargs)
-        self.tun = tun or TunMode()
-        # Without the adapter, traffic would silently leave on Local's own connection:
-        # stop instead, and the panel shows why (tun.failure).
-        self.tun.on_exit = lambda: asyncio.ensure_future(self.stop())
+
+        self.tun = tun
+        if self.tun is not None:
+            self.tun.on_exit = lambda: asyncio.ensure_future(self.stop())
         self.actions = asyncio.Lock()
         self.mode = "browser"
+        self.backend = "packet"
         self.strict = True
         self.routes = WebRoutes(self.local_port, socks_auth=self.socks_auth)
+        self.routes.backend = self
         self.settings = SavedRoutes(folder, native)
         self.settings.restore()
+        self.traffic_file = folder / "traffic.bin"
+        self.policy_error = False
+        if self.traffic_file.exists():
+            try:
+                self.policy = TrafficPolicy(**load(self.traffic_file))
+            except (OSError, ValueError, TypeError, AttributeError):
+                self.policy_error = True
+                self.last = "The saved traffic settings could not be read. Save the filters again."
+        self.routes.policy = TrafficPolicy(tcp="block") if self.policy_error else self.policy
         # Addresses are encrypted for this Windows user, like the pairing secrets.
         self.address_file = folder / "addresses.bin"
         legacy = folder / "addresses.json"
@@ -58,20 +72,27 @@ class SplitProxy(Proxy):
                 self.proxy_settings = self.validate_proxy(
                     saved["kind"], saved["host"], str(saved["port"]), saved["user"],
                     saved["password"], "\n".join(saved["direct_ips"]))
+                if saved.get("socks_fallback") is True and saved["kind"] == "http":
+                    self.proxy_settings["socks_fallback"] = True
         except (OSError, ValueError, KeyError, TypeError):
             self.proxy_settings = None
             self.last = "The saved proxy server could not be read. Enter it again under Edit proxy."
         # The last role and routing method are not secret, so they are kept in plain JSON.
         self.preferences_file = folder / "preferences.json"
-        self.preferences = {"role": "", "mode": "browser", "strict": True}
+        self.preferences = {"role": "", "mode": "browser", "strict": True, "backend": "packet"}
         try:
             saved = json.loads(self.preferences_file.read_text(encoding="utf-8"))
             if saved.get("role") in ROLES:
                 self.preferences["role"] = saved["role"]
             if saved.get("mode") in MODES:
                 self.preferences["mode"] = saved["mode"]
+            elif saved.get("mode") == "all":
+                self.preferences["mode"] = "manual"
+                self.last = self.last or LEGACY_ROUTE
             if isinstance(saved.get("strict"), bool):
                 self.preferences["strict"] = saved["strict"]
+            if saved.get("backend") in BACKENDS:
+                self.preferences["backend"] = saved["backend"]
         except (OSError, ValueError, AttributeError):
             pass
 
@@ -140,7 +161,10 @@ class SplitProxy(Proxy):
             if (keep_password and saved and user.strip() == saved["user"]
                     and valid_host(host) == saved["host"]):
                 password = saved["password"]
-            settings = self.validate_proxy(kind, host, port, user, password, direct_ips)
+            automatic = kind == "http_auto"
+            settings = self.validate_proxy("http" if automatic else kind, host, port, user, password, direct_ips)
+            if automatic:
+                settings["socks_fallback"] = True
             save(self.proxy_file, {**settings, "direct_ips": list(settings["direct_ips"])})
             self.proxy_settings = settings
             self.last = ""
@@ -161,20 +185,47 @@ class SplitProxy(Proxy):
             self.last = ""
             return self.status()
 
+    async def configure_traffic(self, data):
+        async with self.actions:
+            if self.listener:
+                raise ValueError("Stop the proxy before editing traffic filters.")
+            if set(data) - self.policy.settings().keys():
+                raise ValueError("Unknown traffic setting.")
+            policy = TrafficPolicy(**data)
+            save(self.traffic_file, policy.settings())
+            self.routes.policy = self.policy = policy
+            self.policy_error = False
+            self.last = ""
+            return self.status()
+
+    @property
+    def packet_system(self):
+        return bool(getattr(self.tun, "packet_backend", False))
+
+    @property
+    def backend_options(self):
+        return self.packet_system and bool(getattr(self.tun, "backend_options", False))
+
     def status(self):
         status = super().status()
-        if self.tun.failure:
+        status["packet_system"] = self.packet_system
+        status["backend_options"] = self.backend_options
+        status["backend"] = self.backend if self.listener and self.mode == "all" else self.preferences["backend"]
+        if self.tun is not None and self.tun.failure:
             status["last"] = self.tun.failure
-        if self.tun.progress:
+        if self.tun is not None and self.tun.progress:
             status["progress"] = self.tun.progress
         server = self.proxy_settings
-        return {**status, "main_ip": self.main_ip,
+        return {**status, "main_ip": self.main_ip, "traffic": self.policy.settings(),
+                "upstream_health": self.upstream.health() if self.upstream else [],
+                "http_cache": {"hits": self.routes.cache.hits, "misses": self.routes.cache.misses,
+                               "revalidated": self.routes.cache.revalidated},
                 "direct_ips": self.local_direct if self.local_direct is not None else self.routes.direct_ips,
                 "mode": self.mode if self.listener else self.preferences["mode"],
                 "strict": self.strict if self.listener else self.preferences["strict"],
                 "note": self.note if self.listener else "",
                 # The password never goes back to the panel.
-                "proxy_server": {"kind": server["kind"], "host": server["host"], "port": server["port"],
+                "proxy_server": {"kind": "http_auto" if server.get("socks_fallback") else server["kind"], "host": server["host"], "port": server["port"],
                                  "user": server["user"], "password_saved": bool(server["password"]),
                                  "direct_ips": server["direct_ips"]} if server else None}
 
@@ -189,81 +240,140 @@ class SplitProxy(Proxy):
         if self.upstream.kind != "socks5":
             return f"{describe(self.upstream.kind)} proxies carry TCP only, so UDP (games, voice calls) can't use this proxy."
         try:
-            _, writer, _ = await self.upstream.udp_associate()
+            _, writer, relay = await self.upstream.udp_associate()
             writer.close()
+            if self.pin_upstream and relay[0] not in self.upstream.ips:
+                return "The UDP relay must use the SOCKS5 server IP for all-program routing."
             return ""
         except (ProxyRefused, OSError) as exc:
             return f"This SOCKS5 proxy does not carry UDP, so games and voice calls may not work ({exc})."[:300]
 
-    async def start(self, role, code="", mode="", strict=""):
+    async def start(self, role, code="", mode="", strict="", backend=None):
         mode = mode or self.preferences["mode"]
-        if mode not in MODES:
-            raise ValueError("Choose Edge & Chrome or All programs.")
         if strict not in ("", "on", "off"):
             raise ValueError("Invalid strict routing setting.")
+        if backend is not None and backend not in BACKENDS:
+            raise ValueError("Choose packet routing or virtual Ethernet.")
+        if mode == "all":
+            if self.tun is None or self.packet_system and role != "proxy":
+                raise ValueError(LEGACY_ROUTE)
+        elif mode not in MODES:
+            raise ValueError("Choose HTTP or SOCKS5.")
         strict = self.preferences["strict"] if strict == "" else strict == "on"
         async with self.actions:
+            server = self.proxy_settings
+            if role == "proxy" and not server:
+                raise ValueError("Enter the proxy server first (Edit proxy).")
+            desktop_route = (self.packet_system and role == "proxy"
+                             and (mode in ("manual", "all") or server["kind"] == "socks5"
+                                  or server.get("socks_fallback", False)))
+            if backend is not None and not desktop_route:
+                raise ValueError("Choose Proxy server and All programs to select a routing method.")
+            if desktop_route:
+                # Startup and older panels omit the backend. Reuse the last successful choice.
+                backend = backend or self.preferences["backend"]
+                if backend == "ethernet" and not self.backend_options:
+                    raise ValueError("Virtual Ethernet is unavailable in this version.")
+                mode, strict = "all", True
             if self.listener:
+                if desktop_route and (self.mode != "all" or backend != self.backend):
+                    raise ValueError("Stop the proxy before switching routing methods.")
                 return await super().start(role, code)
+            if role != "main" and self.policy_error:
+                raise ValueError("Save traffic settings before starting.")
             if role == "proxy":
-                if not self.proxy_settings:
-                    raise ValueError("Enter the proxy server first (Edit proxy).")
-                server = self.proxy_settings
+                if desktop_route:
+                    policy = self.policy
+                    if policy.program_mode != "all" or policy.ip_mode != "all":
+                        raise ValueError("Set both traffic filters to All for all-program routing.")
+                    if "direct" in (policy.tcp, policy.udp) or "proxy" not in (policy.tcp, policy.udp):
+                        raise ValueError("Select TCP, UDP or TCP + UDP before starting.")
+                    if policy.tcp == "block" and server["kind"] != "socks5":
+                        raise ValueError("UDP requires a SOCKS5 server. The saved HTTP server supports TCP only.")
+
                 self.upstream = Upstream(server["kind"], server["host"], server["port"],
                                          server["user"], server["password"])
+                self.upstream.socks_fallback = server.get("socks_fallback", False)
+                self.upstream.udp_only = mode == "all" and self.policy.tcp == "block"
+                self.upstream.require_astrill = self.policy.egress == "astrill"
+                self.upstream.prepare_tcp = desktop_route and self.policy.tcp == "proxy"
             try:
                 if role == "proxy":
                     await self.upstream.resolve()
                 await super().start(role, code)
             except BaseException:
+                if self.upstream:
+                    await self.upstream.close()
                 self.upstream = None
                 raise
             self.mode, self.strict, self.note = mode, strict, ""
+            if desktop_route:
+                self.backend = backend
             if role in ("end", "proxy"):
                 try:
                     if role == "proxy":
                         # The proxy server has its own Direct IPs.
                         self.local_direct = self.routes.direct_ips
                         self.routes.direct_ips = self.proxy_settings["direct_ips"]
+                    self.routes.socks_port = self.listener.sockets[0].getsockname()[1]
                     await self.routes.listen()
                     await self.routes.switch(True)
                     if mode == "all":
-                        # Every program goes through the adapter, so the Windows proxy
-                        # setting is left as it is.
+                        # Both system routing methods leave Windows proxy settings alone.
                         if role == "end":
                             await self.check_udp()
                         else:
                             self.check_not_on_this_pc()
                             self.pin_upstream = True
-                            self.note = await self.proxy_udp_note()
-                        socks_port = self.listener.sockets[0].getsockname()[1]
-                        servers = self.main_ip if role == "end" else self.upstream.ips
-                        # A missing sing-box.exe is downloaded through the tunnel first.
-                        await self.tun.start(build_config(servers, self.routes.direct_ips,
-                                                          socks_port, self.socks_auth, strict=strict,
-                                                          dns_over_https=role == "proxy"),
-                                             proxy_url=f"http://{HOST}:{self.routes.port}")
+                            if self.policy.udp == "proxy":
+                                self.note = await self.proxy_udp_note()
+                                if self.policy.tcp == "block" and self.note:
+                                    raise ValueError(self.note)
+                        if desktop_route:
+                            start = self.tun.start_ethernet if backend == "ethernet" else self.tun.start_packets
+                            udp = self.upstream.kind == "socks5" and self.policy.udp == "proxy" and not self.note
+                            await start(self.upstream.ips, self.routes.direct_ips, self.routes.socks_port,
+                                        self.socks_auth, udp, tcp=self.policy.tcp == "proxy")
+                        else:
+                            from tun import build_config
+                            servers = self.main_ip if role == "end" else self.upstream.ips
+                            await self.tun.start(build_config(servers, self.routes.direct_ips,
+                                                              self.routes.socks_port, self.socks_auth, strict=strict,
+                                                              dns_over_https=role == "proxy"),
+                                                 proxy_url=f"http://{HOST}:{self.routes.port}")
                         self.note = " ".join(filter(None, (self.note, self.tun.notice)))
-                    else:
+                    elif mode == "browser":
                         self.settings.start()
+                    else:
+                        self.note = f"Set the app’s HTTP and HTTPS proxy to {HOST}:{self.routes.port}."
+                    endpoints = [self.main_ip] if role == "end" else self.upstream.ips
+                    self.note = " ".join(filter(None, (self.note, route_note(endpoints))))
                 except BaseException:
                     try:
                         self.settings.restore()
                     finally:
-                        await self.tun.stop()
+                        if self.tun is not None:
+                            await self.tun.stop()
                         await self.routes.switch(False)
                         self.restore_direct()
                         await super().stop()
+                        if self.upstream:
+                            await self.upstream.close()
                         self.upstream = None
                     raise
-            self.remember(role=role, **({"mode": mode, "strict": strict} if role != "main" else {}))
+            if desktop_route:
+                self.remember(role=role, mode="manual", strict=strict, backend=backend)
+            elif role == "main":
+                self.remember(role=role)
+            else:
+                self.remember(role=role, mode=mode, strict=strict)
             return self.status()
 
     def check_not_on_this_pc(self):
         """All programs mode would send a proxy program on this PC its own traffic again."""
         if any(ipaddress.IPv4Address(ip).is_loopback or is_local_address(ip) for ip in self.upstream.ips):
             raise ValueError("The proxy server runs on this computer, so All programs mode would send "
-                             "its own traffic back into it. Use Edge & Chrome, or a proxy on another computer.")
+                             "its own traffic back into it. Use HTTP, or a proxy on another computer.")
 
     def restore_direct(self):
         if self.local_direct is not None:
@@ -275,13 +385,16 @@ class SplitProxy(Proxy):
             try:
                 self.settings.restore()
             finally:
-                await self.tun.stop()
+                if self.tun is not None:
+                    await self.tun.stop()
                 await self.routes.switch(False)
                 self.restore_direct()
-            if self.tun.stop_notice:
+            if self.tun is not None and self.tun.stop_notice:
                 # An adapter disappeared while All programs mode ran: say so after Stop.
                 self.last, self.tun.stop_notice = self.tun.stop_notice, ""
             status = await super().stop()
+            if self.upstream:
+                await self.upstream.close()
             self.upstream = None   # only now: no connection is using it any more
             return status
 
@@ -301,3 +414,5 @@ class SplitProxy(Proxy):
                          cwd=os.path.expanduser("~"), env=env,
                          creationflags=subprocess.CREATE_NEW_CONSOLE)
         return {}
+
+

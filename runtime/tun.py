@@ -1,18 +1,4 @@
-"""All programs mode on Local.
-
-A virtual network adapter (sing-box with its built-in Wintun driver) takes every
-program's TCP and UDP traffic and hands it to Local's SOCKS5 server, which sends it
-through the tunnel to the Host. Creating the adapter needs administrator rights, so
-sing-box runs under tun_helper.py in a separate, elevated process:
-
-  this program  --(loopback socket: config, then "stop")-->  tun_helper.py (elevated)
-                                                               `-- sing-box.exe (job object)
-
-The configuration, which contains the SOCKS5 password, travels only over that socket.
-When this program exits or crashes, the socket closes and the helper ends sing-box.
-Windows then takes the adapter's routes away; the adapter itself is never deleted and
-stays as a hidden device that the next start reuses (see adapters.py for why).
-"""
+"""Shared tunnel configuration and legacy helper protocol."""
 import asyncio
 import contextlib
 import hashlib
@@ -101,8 +87,8 @@ def build_config(main_ip, direct_ips, socks_port, socks_auth, strict=True, dns_o
                 # QUIC (HTTP/3) is refused so browsers fall back to TCP, which the tunnel
                 # carries far better than UDP-inside-TCP.
                 {"protocol": "quic", "action": "reject"},
-                # ping can't go through a SOCKS5 proxy; it uses Local's own connection.
-                {"network": "icmp", "outbound": "direct"},
+                # SOCKS5 cannot carry ping. Keep it off the physical connection.
+                {"network": "icmp", "action": "reject"},
             ],
         },
     }
@@ -169,42 +155,11 @@ def sing_box_ok():
     return SING_BOX.is_file() and file_sha256(SING_BOX) == SING_BOX_SHA256
 
 
-def run_elevated(executable, parameters):
-    """Start a hidden process with administrator rights (shows the UAC prompt)."""
-    import ctypes as ct
-    from ctypes import wintypes as wt
-
-    class ShellExecuteInfo(ct.Structure):
-        _fields_ = [("cbSize", wt.DWORD), ("fMask", wt.ULONG), ("hwnd", wt.HWND),
-                    ("lpVerb", wt.LPCWSTR), ("lpFile", wt.LPCWSTR), ("lpParameters", wt.LPCWSTR),
-                    ("lpDirectory", wt.LPCWSTR), ("nShow", ct.c_int), ("hInstApp", wt.HINSTANCE),
-                    ("lpIDList", ct.c_void_p), ("lpClass", wt.LPCWSTR), ("hkeyClass", wt.HKEY),
-                    ("dwHotKey", wt.DWORD), ("hIconOrMonitor", wt.HANDLE), ("hProcess", wt.HANDLE)]
-
-    SEE_MASK_NOCLOSEPROCESS, SW_HIDE, ERROR_CANCELLED = 0x40, 0, 1223
-    shell = ct.WinDLL("shell32", use_last_error=True)
-    shell.ShellExecuteExW.argtypes = [ct.POINTER(ShellExecuteInfo)]
-    shell.ShellExecuteExW.restype = wt.BOOL
-    info = ShellExecuteInfo(cbSize=ct.sizeof(ShellExecuteInfo),
-                            # python.exe gets its own (hidden) console, which tun_helper.py
-                            # needs to stop sing-box with Ctrl+Break.
-                            fMask=SEE_MASK_NOCLOSEPROCESS,
-                            lpVerb="runas", lpFile=str(executable), lpParameters=parameters,
-                            lpDirectory=str(HERE), nShow=SW_HIDE)
-    if not shell.ShellExecuteExW(ct.byref(info)):
-        error = ct.get_last_error()
-        if error == ERROR_CANCELLED:
-            raise ValueError("Administrator approval was declined. All programs mode needs it to create the network adapter.")
-        raise ct.WinError(error)
-    if info.hProcess:
-        ct.WinDLL("kernel32").CloseHandle(wt.HANDLE(info.hProcess))
-
-
 class TunMode:
-    """Starts and stops the elevated sing-box helper."""
+    """Communicate with a caller-supplied tunnel backend."""
 
-    def __init__(self, launcher=None, on_exit=None):
-        self.launcher = launcher or run_elevated   # replaced in tests
+    def __init__(self, launcher, on_exit=None):
+        self.launcher = launcher
         self.on_exit = on_exit                     # called when sing-box stops on its own
         self.reader = self.writer = None
         self.watch = None
@@ -338,3 +293,4 @@ def describe(answer, fallback):
     if log:
         text += " sing-box: " + " | ".join(line.strip()[-200:] for line in log)
     return text[:700]
+
